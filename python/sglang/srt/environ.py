@@ -768,6 +768,9 @@ class Envs:
     # Radix and sparse KV caches
     # ===================================================================
     SGLANG_RADIX_FORCE_MISS = EnvBool(False)
+    # Prompt-logprob requests re-prefill this many tokens before logprob_start_len
+    # when the tree holds back a reused prefix's sliding window (0 = off).
+    SGLANG_RADIX_LOGPROB_REPREFILL_TOKENS = EnvInt(0)
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
     # Kill-switch for the shared-index (IndexShare) swap-in prefetch

@@ -159,3 +159,65 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
 
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
+
+
+# [s27wu] SGLANG_GFX942_BOOT_WARMUP (gfx942): prefill warm-up before the server takes requests (patch_s27wu.py)
+_GFX942_WARMUP_OFF = ("", "0", "false", "off", "no")
+
+
+def _gfx942_ready_tokens(tokenizer_manager) -> int:
+    import os
+
+    try:
+        from sglang.srt.runtime_context import get_schedule
+
+        chunk = get_schedule().chunked_prefill_size
+    except Exception:  # noqa: BLE001
+        chunk = getattr(tokenizer_manager.server_args, "chunked_prefill_size", None)
+    chunk = chunk if chunk and chunk > 0 else 8192
+    return max(
+        int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_READY_TOKENS", "0") or 0) or chunk,
+        int(os.environ.get("SGLANG_GFX942_TAIL_GRAPH_READY_TOKENS", "0") or 0) or chunk,
+    )
+
+
+@warmup("gfx942_prefill")
+async def gfx942_prefill(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    """One max_new_tokens=1 request per length of SGLANG_GFX942_BOOT_WARMUP (see patch_s27wu.py), then a cache flush."""
+    import os
+    import random
+    import time
+
+    spec = os.environ.get("SGLANG_GFX942_BOOT_WARMUP", "").strip().lower()
+    if spec in _GFX942_WARMUP_OFF:
+        return
+    ready = _gfx942_ready_tokens(tokenizer_manager)
+    if spec in ("1", "auto"):
+        lens = [ready, 8192, 6144, 4096]
+    elif spec == "hg":
+        cp = max(1, int(os.environ.get("CP_SIZE", "8") or 8))
+        step = max(1, int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_STEP", "32") or 32)) * cp
+        top = int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_MAX_TOKENS", "8192") or 8192) // step * step
+        low = int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_MIN_TOKENS", "512") or 512)
+        lens = [ready] + [n for n in range(top, low - 1, -step) if n > 0]
+    else:
+        lens = [ready if x.strip() == "r" else int(x) for x in spec.split(",") if x.strip()]
+    rng = random.Random(20261201)
+    t_all = time.perf_counter()
+    for n in lens:
+        req = GenerateReqInput(
+            input_ids=[rng.randint(1000, 120000) for _ in range(n)],
+            sampling_params={"max_new_tokens": 1, "temperature": 0},
+        )
+        if disaggregation_mode != "null":
+            req.bootstrap_room = 0
+            req.bootstrap_host = FAKE_BOOTSTRAP_HOST
+        t0 = time.perf_counter()
+        async for _ in tokenizer_manager.generate_request(req, None):
+            pass
+        logger.info("[s27wu] boot warm-up: prefill %d tokens %.0f ms", n, (time.perf_counter() - t0) * 1e3)
+    ret = await tokenizer_manager.flush_cache()
+    logger.info(
+        "[s27wu] boot warm-up: %d requests (%s) in %.1f s, cache flush %s",
+        len(lens), ",".join(str(n) for n in lens), time.perf_counter() - t_all, getattr(ret, "success", ret),
+    )

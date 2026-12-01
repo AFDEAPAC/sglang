@@ -421,10 +421,14 @@ async def lifespan(fast_api_app: FastAPI):
         )
 
     # Execute custom warmups
-    if get_serving().warmups is not None:
+    warmups = get_serving().warmups
+    if os.environ.get("SGLANG_GFX942_BOOT_WARMUP", "").strip().lower() not in ("", "0", "false", "off", "no"):
+        # [s27wu] prefill warm-up (srt/entrypoints/warmup.py)
+        warmups = ",".join([w for w in (warmups or "").split(",") if w] + ["gfx942_prefill"])
+    if warmups is not None:
         await execute_warmups(
             get_disagg().disaggregation_mode,
-            get_serving().warmups.split(","),
+            warmups.split(","),
             _global_state.tokenizer_manager,
         )
         logger.info("Warmup ended")

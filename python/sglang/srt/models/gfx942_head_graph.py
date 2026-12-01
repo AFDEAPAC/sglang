@@ -9,6 +9,9 @@ Eligible: a HIP prefill CP extend without speculative, attn_cp_size in SGLANG_GF
 of SGLANG_GFX942_HEAD_GRAPH_MIN_TOKENS..MAX_TOKENS (512..8192) extend tokens, a bounded-replay tail, no DSpark or hidden
 capture, outside any other capture, after one forward of at least the chunked-prefill size (the lazily sized workspaces
 have grown). Only batch-global facts decide, so every rank takes the same path.
+[cpdsg] SGLANG_GFX942_HEAD_GRAPH_DSPARK=1 (default: SGLANG_DSV41_HIP_PREFILL_CP_DSPARK_GRAPH): a DSpark target extend
+is eligible too when every DSpark capture layer comes after late_layer_start: the full layers produce no aux state
+(the tail loop or the tail graph captures it) and DSpark's FULL hidden capture reads only rows after the last layer.
 
 Buckets: a graph serves every extend whose local row count L (the CP-padded share: ceil(T / cp) rounded up to the CP
 alignment, 8 rows for interleave CP8) rounds up to the same multiple B of SGLANG_GFX942_HEAD_GRAPH_STEP (32) rows, and is
@@ -57,15 +60,29 @@ _MIN_TOKENS = int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_MIN_TOKENS", "512"))
 _MAX_TOKENS = int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_MAX_TOKENS", "8192"))
 _STEP = max(1, int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_STEP", "32")))
 _MAX_MIB = float(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_MAX_MIB", "2048"))
+# [s27mib] SGLANG_GFX942_HEAD_GRAPH_MIB_CAPTURE_ONLY=1: the cap counts the capture pass only, not the eager warmup's
+# allocator growth (re-counted after every flush_cache / empty_cache)
+_MIB_CAPTURE_ONLY = _on("SGLANG_GFX942_HEAD_GRAPH_MIB_CAPTURE_ONLY")
 _CHECK = int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_CHECK", "0"))
 _READY_TOKENS = int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_READY_TOKENS", "0"))
 _TIMING = _on("SGLANG_GFX942_HEAD_GRAPH_TIMING")
 _LOG_EVERY = int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_LOG_EVERY", "2000"))
+# [cpdsg] DSpark target extends (module docstring). SGLANG_DSV41_HIP_PREFILL_CP_DSPARK_GRAPH_OFF=<path>: while
+# <path>.head exists they run eager (an A/B on one server: create / remove the file only while it is idle)
+_DSPARK = _on("SGLANG_GFX942_HEAD_GRAPH_DSPARK", os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_DSPARK_GRAPH") or "0")
+_DSPARK_OFF = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_DSPARK_GRAPH_OFF") or None
 # SGLANG_GFX942_HEAD_GRAPH_MOE_STOCK=1: the captured layers keep the stock CP MoE (gfx942_cp_moe stays off inside captures)
 _MOE_STOCK = _on("SGLANG_GFX942_HEAD_GRAPH_MOE_STOCK")
 # SGLANG_GFX942_HEAD_GRAPH_PRIME (default 1): the first capture records the largest bucket first, so the shared pool is
 # sized once and every later (smaller) bucket is carved from its freed blocks
 _PRIME = _on("SGLANG_GFX942_HEAD_GRAPH_PRIME", "1")
+# [s27ai] SGLANG_GFX942_HEAD_GRAPH_ATTN_INPLACE=1: the attention break lets gfx942_mla_share.prefill write the
+# segment's output rows directly (no copy of the attention result); other kernel paths keep the copy
+_ATTN_INPLACE = _on("SGLANG_GFX942_HEAD_GRAPH_ATTN_INPLACE")
+# SGLANG_GFX942_HEAD_GRAPH_ATTN_INPLACE_CHECK=n: the first n in-place results are compared with a fresh call
+_INPLACE_CHECK = int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_ATTN_INPLACE_CHECK", "0") or 0)
+_INPLACE_MOD = "sglang.kernels.ops.attention.dsv4.triton_sparse_decode.gfx942_mla_share"
+_inplace = {"used": 0, "copied": 0}
 
 _scope = [False]
 _capturing = [False]
@@ -155,19 +172,52 @@ def _attention(backend, q, k, o, layer, compress_ratio, attn_sink, save_kv_cache
             if isinstance(inv_rope, tuple)
             else inv_rope
         )
-    ret = backend.forward(
-        q=q[:n],
-        k=kv,
-        v=kv,
-        layer=layer,
-        forward_batch=_fb(),
-        compress_ratio=compress_ratio,
-        attn_sink=attn_sink,
-        save_kv_cache=save_kv_cache,
-        **kw,
-    )
     live = o[:n]
-    live.copy_(ret.reshape(live.shape))
+    tgt = None
+    if _ATTN_INPLACE and live.is_contiguous() and live.dim() >= 3:
+        import sys
+
+        tgt = sys.modules.get(_INPLACE_MOD)
+        if tgt is not None and hasattr(tgt, "OUT_TARGET"):
+            tgt.OUT_TARGET[0] = live.view(-1, live.shape[-2], live.shape[-1])  # [s27ai]
+        else:
+            tgt = None
+    try:
+        ret = backend.forward(
+            q=q[:n],
+            k=kv,
+            v=kv,
+            layer=layer,
+            forward_batch=_fb(),
+            compress_ratio=compress_ratio,
+            attn_sink=attn_sink,
+            save_kv_cache=save_kv_cache,
+            **kw,
+        )
+    finally:
+        if tgt is not None:
+            tgt.OUT_TARGET[0] = None
+    if tgt is not None and ret.data_ptr() == live.data_ptr() and ret.numel() == live.numel():
+        _inplace["used"] += 1
+        if _inplace["used"] == 1:
+            logger.warning("[s27ai] head graph attention output written in place (rows %d, shape %s)", n,
+                           tuple(live.shape))
+        if _inplace["used"] <= _INPLACE_CHECK:
+            # the same call into a fresh tensor (this break stores no KV), compared bit for bit
+            ref = backend.forward(
+                q=q[:n], k=kv, v=kv, layer=layer, forward_batch=_fb(), compress_ratio=compress_ratio,
+                attn_sink=attn_sink, save_kv_cache=save_kv_cache, **kw,
+            )
+            same = ref.data_ptr() != live.data_ptr() and torch.equal(ref.reshape(live.shape), live)
+            logger.warning("[s27ai] check %d: rows %d layer %s in-place output %s", _inplace["used"], n,
+                           getattr(layer, "layer_id", "?"), "bit-identical" if same else "DIFFERS")
+    else:
+        if tgt is not None:
+            _inplace["copied"] += 1
+            if _inplace["copied"] == 1:
+                logger.warning("[s27ai] attention result not in the output rows (rows %d, %s): copied", n,
+                               tuple(ret.shape))
+        live.copy_(ret.reshape(live.shape))
     if o.shape[0] > n:
         o[n:].zero_()
 
@@ -545,7 +595,7 @@ def _capture(model, rows, n, live, fb, cp):
         return None
     free2 = torch.cuda.mem_get_info()[0]
     used = (free0 - free2) / 2**20
-    _st["mib"] += max(used, 0.0)
+    _st["mib"] += max((free1 - free2) / 2**20 if _MIB_CAPTURE_ONLY else used, 0.0)  # [s27mib]
     g = _Graph(graph, rows, views, outputs, kind, list(_cap_kinds))
     _graphs[rows] = g
     logger.warning(
@@ -623,12 +673,21 @@ def _check(model, g, live, n, fb, out):
     logger.warning(msg)
 
 
+def _dspark_eligible(model):
+    """[cpdsg] A DSpark target extend may take the head graph: every capture layer is a tail layer."""
+    if not _DSPARK or (_DSPARK_OFF is not None and os.path.exists(_DSPARK_OFF + ".head")):
+        return False
+    layers = getattr(model, "dspark_layers_to_capture", None)
+    late = model.late_layer_start
+    return bool(layers) and late is not None and all(int(i) > late for i in layers)
+
+
 def _ineligible(model, state, positions, input_ids, input_ids_global, fb, capture_dspark, tail, hash_ids):
     from sglang.srt.layers.cp.utils import is_cp_active
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.runtime_context import get_parallel
 
-    if capture_dspark:
+    if capture_dspark and not _dspark_eligible(model):
         return "dspark"
     if tail is None or model.late_layer_start is None or model.late_layer_start <= model.start_layer:
         return "no tail"
@@ -651,7 +710,7 @@ def _ineligible(model, state, positions, input_ids, input_ids_global, fb, captur
     if tokens < _MIN_TOKENS or tokens > _MAX_TOKENS:
         return "tokens"
     capture = getattr(fb, "capture_hidden_mode", None)
-    if capture is not None and capture.need_capture():
+    if capture is not None and capture.need_capture() and not capture_dspark:  # [cpdsg]
         return "hidden capture"
     if (state.pre is not None or state.input is not None or state.stats is not None
             or not isinstance(state.streams, torch.Tensor)):
@@ -737,6 +796,11 @@ def run(model, state, positions, input_ids, input_ids_global, forward_batch, cap
     _st["replays"] += 1
     _st["host_ms"] += (time.perf_counter() - t0) * 1e3
     r = _st["replays"]
+    if capture_dspark:
+        _st["dspark"] = _st.get("dspark", 0) + 1
+        if _st["dspark"] == 1:
+            logger.warning("[cpdsg] first head graph replay of a DSpark target extend (rows %d of %d, capture layers %s)",
+                           n, rows, list(model.dspark_layers_to_capture))
     if r == 1 or r % _LOG_EVERY == 0 or (_TIMING and r in (50, 200)):
         logger.warning(
             "[s19hg] replays %d, mean host %.2f ms per head, graphs %s, skipped %s%s",

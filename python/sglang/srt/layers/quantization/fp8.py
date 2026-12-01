@@ -275,6 +275,81 @@ def cast_e2m1fn_to_e4m3fn(
     )
 
 
+def dspark_mxfp4_to_block_fp8(
+    w_packed: torch.Tensor,
+    scale_e8m0: torch.Tensor,
+    fp8_dtype: torch.dtype,
+    block: int = 128,
+    experts_per_chunk: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor, dict]:
+    """[dfp8] Packed MXFP4 experts (E, N, K/2) with E8M0 1x32 scales (E, N, K/32) ->
+    block-FP8 experts (E, N, K) with fp32 block scales (E, N/block, K/block).
+
+    The bits of cast_e2m1fn_to_e4m3fn, and on e4m3fnuz of that followed by
+    normalize_e4m3fn_to_e4m3fnuz: a block's scale is 2^(largest group exponent -
+    offset) and a group keeps its E2M1 values times 2^(group exponent - block
+    maximum + offset), offset 6 for e4m3fn (6 * 2^6 <= 448) and 5 for e4m3fnuz
+    (6 * 2^5 <= 240). Exact whenever the group exponents of a block lie within 14
+    of its maximum; stats["inexact"] counts the elements whose dequantized FP8
+    value differs from the MXFP4 value.
+    """
+    E, N, half_k = w_packed.shape
+    K = half_k * 2
+    gpb = block // 32
+    assert block % 32 == 0 and N % block == 0 and K % block == 0, (N, K, block)
+    assert tuple(scale_e8m0.shape) == (E, N, K // 32), (scale_e8m0.shape, (E, N, K))
+    offset = 5 if fp8_dtype == torch.float8_e4m3fnuz else 6
+    device = w_packed.device
+    table = DSV4_DEQUANT_FP4_TABLE.to(device)
+    w_u8 = w_packed.view(torch.uint8)
+    s_u8 = scale_e8m0.view(torch.uint8)
+    out = torch.empty((E, N, K), dtype=fp8_dtype, device=device)
+    out_scale = torch.empty(
+        (E, N // block, K // block), dtype=torch.float32, device=device
+    )
+    stats = {"elements": E * N * K, "inexact": 0, "max_span": 0, "blocks_over_14": 0}
+    max_err = torch.zeros((), dtype=torch.float32, device=device)
+    max_abs = torch.zeros((), dtype=torch.float32, device=device)
+
+    def pow2(exponent):
+        # exactly 2**exponent as float32 for exponents in [-126, 127]
+        exponent = exponent.clamp(-126, 127) + 127
+        return (exponent.to(torch.int32) << 23).view(torch.float32)
+
+    for e0 in range(0, E, experts_per_chunk):
+        e1 = min(e0 + experts_per_chunk, E)
+        n = e1 - e0
+        b = s_u8[e0:e1].to(torch.int32)
+        if bool((b == 255).any()):
+            raise ValueError("[dfp8] NaN (0xFF) E8M0 scale in a DSpark draft expert")
+        b = b.view(n, N // block, block, K // block, gpb)
+        bmax = b.amax(dim=(2, 4), keepdim=True)
+        w = w_u8[e0:e1]
+        vals = torch.stack(
+            (table[(w & 0x0F).long()], table[(w >> 4).long()]), dim=-1
+        ).view(n, N // block, block, K // block, gpb, 32)
+        q = (vals * pow2(b - bmax + offset).unsqueeze(-1)).to(fp8_dtype)
+        if fp8_dtype == torch.float8_e4m3fnuz:
+            # 0x80 (-0 in e4m3fn) is NaN in e4m3fnuz, as in normalize_e4m3fn_to_e4m3fnuz
+            q_u8 = q.view(torch.uint8)
+            q_u8.masked_fill_(q_u8 == 0x80, 0)
+        block_scale = pow2(bmax - 127 - offset)
+        out[e0:e1] = q.view(n, N, K)
+        out_scale[e0:e1] = block_scale.view(n, N // block, K // block)
+        exact = vals * pow2(b - 127).unsqueeze(-1)
+        err = (q.float() * block_scale.unsqueeze(-1) - exact).abs()
+        stats["inexact"] += int((err != 0).sum())
+        max_err = torch.maximum(max_err, err.max())
+        max_abs = torch.maximum(max_abs, exact.abs().max())
+        nonzero = vals.ne(0).any(dim=-1)
+        span = torch.where(nonzero, bmax - b, torch.zeros_like(b)).amax(dim=(2, 4))
+        stats["max_span"] = max(stats["max_span"], int(span.max()))
+        stats["blocks_over_14"] += int((span > 14).sum())
+    stats["max_abs_err"] = float(max_err)
+    stats["max_abs"] = float(max_abs)
+    return out, out_scale, stats
+
+
 class Fp8Config(QuantizationConfig):
     """Config class for FP8."""
 
@@ -2054,6 +2129,61 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
                 if (
                     _is_hip
+                    and get_bool_env_var("SGLANG_DSV41_DSPARK_DRAFT_MOE_FP8", "false")
+                    and _get_flags().moe.speculative_context
+                    and get_moe_runner_backend().is_triton()
+                ):
+                    # [dfp8] The three same-model DSpark MTP layers only: cast the
+                    # packed E2M1/E8M0 experts to block FP8 [128, 128] (the lossless
+                    # cast of DeepSeek's convert.py, see dspark_mxfp4_to_block_fp8)
+                    # for the Triton fp8_w8a8 block path -- half the memory of the
+                    # BF16 expansion below, which this env takes precedence over.
+                    fp8_dtype = (
+                        torch.float8_e4m3fnuz if _is_fp8_fnuz else torch.float8_e4m3fn
+                    )
+                    converted = {}
+                    for name in ("w13", "w2"):
+                        converted[name] = dspark_mxfp4_to_block_fp8(
+                            getattr(layer, f"{name}_weight").data,
+                            getattr(layer, f"{name}_weight_scale_inv").data,
+                            fp8_dtype,
+                        )
+                    for name, (w_fp8, w_scale, _) in converted.items():
+                        setattr(
+                            layer,
+                            f"{name}_weight",
+                            torch.nn.Parameter(w_fp8, requires_grad=False),
+                        )
+                        setattr(
+                            layer,
+                            f"{name}_weight_scale_inv",
+                            torch.nn.Parameter(w_scale, requires_grad=False),
+                        )
+                    layer._dspark_triton_fp8_moe = True
+                    torch.cuda.empty_cache()
+                    s13, s2 = converted["w13"][2], converted["w2"][2]
+                    logger.info(
+                        "[dfp8] DSpark Triton MoE cast MXFP4 to block-FP8 %s: w13=%s "
+                        "w2=%s; inexact elements w13 %d/%d w2 %d/%d (max abs err %.3g "
+                        "of max |w| %.3g); max block exponent span %d, blocks over "
+                        "14: %d",
+                        fp8_dtype,
+                        tuple(layer.w13_weight.shape),
+                        tuple(layer.w2_weight.shape),
+                        s13["inexact"],
+                        s13["elements"],
+                        s2["inexact"],
+                        s2["elements"],
+                        max(s13["max_abs_err"], s2["max_abs_err"]),
+                        max(s13["max_abs"], s2["max_abs"]),
+                        max(s13["max_span"], s2["max_span"]),
+                        s13["blocks_over_14"] + s2["blocks_over_14"],
+                    )
+                    del converted
+                    return
+
+                if (
+                    _is_hip
                     and get_bool_env_var(
                         "SGLANG_DSV41_DSPARK_TRITON_BF16_MOE", "false"
                     )
@@ -3330,6 +3460,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         return requested_method
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
+        if getattr(layer, "_dspark_triton_fp8_moe", False):
+            # [dfp8] Cast to block FP8 at load: fp32 [128, 128] block scales, dynamic
+            # per-token-group-128 FP8 activations; no static input scale.
+            return TritonMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+                b13=getattr(layer, "w13_weight_bias", None),
+                b2=getattr(layer, "w2_weight_bias", None),
+                use_fp8_w8a8=True,
+                w13_scale=layer.w13_weight_scale_inv,
+                w2_scale=layer.w2_weight_scale_inv,
+                block_shape=[128, 128],
+            )
         if getattr(layer, "_dspark_triton_bf16_moe", False):
             # Dequantized at load: the experts are BF16 and the e8m0 scales
             # describe weights that are gone. Pass neither, and do not claim

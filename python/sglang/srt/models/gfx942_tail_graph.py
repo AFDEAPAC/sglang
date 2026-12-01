@@ -6,6 +6,12 @@ after write_tail_source_kv, enter_late_layer_tail and the row narrowing; run() r
 when the eager loop must run. Eligible: prefill CP, extend without speculative, one request whose tail has
 SGLANG_GFX942_TAIL_GRAPH_ROWS (128) rows, attention without head padding, no DSpark capture, outside any other capture, after
 one forward of at least the chunked-prefill size (the lazily sized workspaces have grown) and _WARM eligible eager tails.
+[cpdsg] SGLANG_GFX942_TAIL_GRAPH_DSPARK=1 (default: SGLANG_DSV41_HIP_PREFILL_CP_DSPARK_GRAPH): a DSpark target extend
+is eligible too when its capture layers all come after late_layer_start and carry no Engram. The graph computes the
+stream means of those layers' attention input into its own buffers (keeping the boundary posts the eager loop keeps
+for them) and run() appends them to the forward's AuxHiddenStatePacker after the replay, as gfx942_tail_graph_tp
+does without CP: the local rows of the tail's CP layout, which DeepseekV4ForCausalLM.postprocess_cp_output ([cpds])
+gathers.
 
 The body is the eager loop: forward_layer_fused_boundary for layers late_layer_start .. end_layer - 1. What reads
 per-request state runs as an eager break against the live forward batch (deepseek_v4.py asks in_scope() at three sites):
@@ -48,6 +54,13 @@ _WARM = int(os.environ.get("SGLANG_GFX942_TAIL_GRAPH_WARM", "2"))
 _ROWS = int(os.environ.get("SGLANG_GFX942_TAIL_GRAPH_ROWS", "128"))
 _READY_TOKENS = int(os.environ.get("SGLANG_GFX942_TAIL_GRAPH_READY_TOKENS", "0"))
 _LOG_EVERY = int(os.environ.get("SGLANG_GFX942_TAIL_GRAPH_LOG_EVERY", "2000"))
+# [cpdsg] DSpark target extends (module docstring). SGLANG_DSV41_HIP_PREFILL_CP_DSPARK_GRAPH_OFF=<path>: while
+# <path>.tail exists they run eager (an A/B on one server: create / remove the file only while it is idle)
+_DSPARK = os.environ.get(
+    "SGLANG_GFX942_TAIL_GRAPH_DSPARK", os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_DSPARK_GRAPH") or "0"
+).lower() in ("1", "true")
+_DSPARK_OFF = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_DSPARK_GRAPH_OFF") or None
+_dspark_cache = {}
 
 _scope = [False]
 _live = {"fb": None}
@@ -252,10 +265,10 @@ def _ready_tokens():
     return chunk if chunk and chunk > 0 else 8192
 
 
-def _ineligible(model, state, fb, capture_dspark, tail):
+def _ineligible(model, state, fb, capture_dspark, tail, dspark_layers=None):
     from sglang.srt.models.deepseek_v4_mhc import HcPending
 
-    if capture_dspark:
+    if capture_dspark and not dspark_layers:  # [cpdsg] run()'s _dspark_layers
         return "dspark"
     if tail is None or getattr(tail, "cp_metadata", None) is None:
         return "not cp"
@@ -269,7 +282,7 @@ def _ineligible(model, state, fb, capture_dspark, tail):
     if int(tail.extend_seq_lens_cpu[0]) != _ROWS:
         return "tail rows"
     capture = getattr(fb, "capture_hidden_mode", None)
-    if capture is not None and capture.need_capture():
+    if capture is not None and capture.need_capture() and not capture_dspark:  # [cpdsg]
         return "hidden capture"
     if state.input is not None or state.stats is not None:
         return "state extras"
@@ -279,6 +292,22 @@ def _ineligible(model, state, fb, capture_dspark, tail):
     if getattr(layer.self_attn, "attn_tp_size", 1) != 1:
         return "attn tp"
     return None
+
+
+def _dspark_layers(model):
+    """[cpdsg] The DSpark capture layers a tail graph computes (sorted; all after late_layer_start, none with an
+    Engram), or None when a DSpark extend keeps the eager tail loop."""
+    if not _DSPARK or (_DSPARK_OFF is not None and os.path.exists(_DSPARK_OFF + ".tail")):
+        return None
+    key = id(model)
+    if key not in _dspark_cache:
+        layers = tuple(sorted({int(i) for i in (getattr(model, "dspark_layers_to_capture", None) or ())}))
+        late, end = model.late_layer_start, model.end_layer
+        ok = bool(layers) and late is not None and all(
+            late < i < end and getattr(model.layers[i], "engram", None) is None for i in layers
+        )
+        _dspark_cache[key] = layers if ok else None
+    return _dspark_cache[key]
 
 
 def _leaves(state):
@@ -303,7 +332,7 @@ def _rebuild(kind, ts):
     return HcState(streams, rest[0] if has_pre else None)
 
 
-def _body(model, kind, n_state, inputs, fb):
+def _body(model, kind, n_state, inputs, fb, dspark_layers=()):
     from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
     from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, check_cuda_graph_backend
     from sglang.srt.models.deepseek_v4_platform_stage import forward_layer_fused_boundary
@@ -312,7 +341,17 @@ def _body(model, kind, n_state, inputs, fb):
     positions, input_ids = inputs[n_state], inputs[n_state + 1]
     ids_global = inputs[n_state + 2] if len(inputs) > n_state + 2 else input_ids
     tc = check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+    aux = []
     for i in range(model.late_layer_start, model.end_layer):
+        if i in dspark_layers:
+            from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
+
+            # [cpdsg] the eager loop's DSpark capture: the stream mean of the layer's attention input
+            residual = state.residual
+            out = residual.new_empty(residual[:, 0].shape)
+            mhc_stream_mean(residual, out=out)
+            aux.append(out)
+            del residual
         ctx = nullcontext() if tc else get_global_expert_distribution_recorder().with_current_layer(i)
         with ctx:
             state = forward_layer_fused_boundary(
@@ -323,19 +362,20 @@ def _body(model, kind, n_state, inputs, fb):
                 input_ids=input_ids,
                 forward_batch=fb,
                 input_ids_global=ids_global,
-                capture_dspark=False,
+                capture_dspark=bool(dspark_layers),
             )
     state = state.materialized(model.layers[model.end_layer - 1].hc_cfg)
-    return [state.residual, state.pre]
+    return [state.residual, state.pre, *aux]
 
 
 class _Graph:
-    __slots__ = ("graph", "static", "outputs", "kind", "n_state", "pool", "kv_refs", "kinds", "meta_cap")
+    __slots__ = ("graph", "static", "outputs", "kind", "n_state", "pool", "kv_refs", "kinds", "meta_cap", "dspark")
 
-    def __init__(self, graph, static, outputs, kind, n_state, pool, kv_refs, kinds, meta_cap):
+    def __init__(self, graph, static, outputs, kind, n_state, pool, kv_refs, kinds, meta_cap, dspark=()):
         self.graph, self.static, self.outputs = graph, static, outputs
         self.kind, self.n_state, self.pool, self.kv_refs = kind, n_state, pool, kv_refs
         self.kinds, self.meta_cap = kinds, meta_cap
+        self.dspark = dspark  # [cpdsg] capture layers whose aux states follow residual / pre in outputs
 
 
 _TIMING = _on("SGLANG_GFX942_TAIL_GRAPH_TIMING")
@@ -385,7 +425,7 @@ def _group_captures(ctx):
     return stack
 
 
-def _capture(model, key, live, kind, n_state, fb):
+def _capture(model, key, live, kind, n_state, fb, dspark_layers=()):
     from sglang.srt.distributed.parallel_state import graph_capture
     from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
         BreakableCUDAGraph,
@@ -405,7 +445,7 @@ def _capture(model, key, live, kind, n_state, fb):
     try:
         with _step(fb):
             tp.barrier()
-            _body(model, kind, n_state, static, fb)  # eager warmup: lazy state, JIT, real collectives
+            _body(model, kind, n_state, static, fb, dspark_layers)  # eager warmup: lazy state, JIT, real collectives
             torch.cuda.synchronize()
             tp.barrier()
             kv_refs = _kv_targets(fb) if _KV else None
@@ -423,7 +463,7 @@ def _capture(model, key, live, kind, n_state, fb):
                 with graph_capture(stream=stream) as ctx, _group_captures(ctx):
                     with BreakableCUDAGraphCapture(cuda_graph=graph, pool=pool, stream=ctx.stream,
                                                    capture_error_mode="thread_local", barrier_fn=tp.barrier):
-                        outputs = _body(model, kind, n_state, static, fb)
+                        outputs = _body(model, kind, n_state, static, fb, dspark_layers)
             finally:
                 _mode["kv_inline"] = False
                 _mode["attn_inline"] = False
@@ -439,7 +479,7 @@ def _capture(model, key, live, kind, n_state, fb):
         logger.warning("[s13tg] tail graph disabled on every rank: %s", _st["disabled"])
         return None
     used = free0 - torch.cuda.mem_get_info()[0]
-    g = _Graph(graph, static, outputs, kind, n_state, pool, kv_refs, list(_cap_kinds), meta_cap)
+    g = _Graph(graph, static, outputs, kind, n_state, pool, kv_refs, list(_cap_kinds), meta_cap, dspark_layers)
     _graphs[key] = g
     logger.warning(
         "[s13tg] captured tail graph %s: layers %d-%d, %d segments, %d breaks, KV store %s, attention %s, %.2f s, +%.1f MiB",
@@ -453,6 +493,8 @@ def _capture(model, key, live, kind, n_state, fb):
         time.perf_counter() - t0,
         used / 2**20,
     )
+    if dspark_layers:
+        logger.warning("[cpdsg] tail graph %s computes the DSpark aux states of layers %s", key[1], list(dspark_layers))
     return g
 
 
@@ -461,9 +503,9 @@ def _check(model, g, live, fb, out):
     k = _st["checks"]
     got = [t.clone() for t in out]
     inp = [t.clone() for t in live]
-    refs = [_body(model, g.kind, g.n_state, [t.clone() for t in inp], fb)]
+    refs = [_body(model, g.kind, g.n_state, [t.clone() for t in inp], fb, g.dspark)]
     if k == 1:
-        refs.append(_body(model, g.kind, g.n_state, [t.clone() for t in inp], fb))
+        refs.append(_body(model, g.kind, g.n_state, [t.clone() for t in inp], fb, g.dspark))
 
     def cmp(a, b):
         d = (a.float() - b.float()).abs()
@@ -473,21 +515,30 @@ def _check(model, g, live, fb, out):
     msg = f"[s13tg] check {k}: rows {live[0].shape[0]} | graph vs eager: residual {cmp(got[0], refs[0][0])}"
     if got[1] is not None:
         msg += f" | pre {cmp(got[1], refs[0][1])}"
+    for j, layer in enumerate(g.dspark):  # [cpdsg]
+        msg += f" | aux{layer} {cmp(got[2 + j], refs[0][2 + j])}"
     msg += f" | finite {bool(torch.isfinite(got[0]).all().item())}"
     if len(refs) > 1:
         msg += f" | eager vs eager: residual {cmp(refs[1][0], refs[0][0])}"
+        for j, layer in enumerate(g.dspark):
+            msg += f" | aux{layer} {cmp(refs[1][2 + j], refs[0][2 + j])}"
     logger.warning(msg)
 
 
-def run(model, state, positions, input_ids, input_ids_global, forward_batch, capture_dspark, tail):
-    """The tail layers' output HcState from the graph, or None for the eager loop."""
+def run(model, state, positions, input_ids, input_ids_global, forward_batch, capture_dspark, tail, dspark_aux=None):
+    """The tail layers' output HcState from the graph (a DSpark extend's aux states appended to dspark_aux), or None
+    for the eager loop."""
     if not ENABLED or _st["disabled"] is not None:
         return None
     if not _st["ready"]:
         lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
         if lens is not None and sum(int(x) for x in lens) >= _ready_tokens():
             _st["ready"] = True
-    why = "not ready" if not _st["ready"] else _ineligible(model, state, forward_batch, capture_dspark, tail)
+    # [cpdsg] () without DSpark; with it the capture layers the graph computes, or None (eager)
+    dspark_layers = (_dspark_layers(model) if dspark_aux is not None else None) if capture_dspark else ()
+    why = "not ready" if not _st["ready"] else _ineligible(
+        model, state, forward_batch, capture_dspark, tail, dspark_layers
+    )
     if why:
         _st["skip"][why] = _st["skip"].get(why, 0) + 1
         return None
@@ -501,9 +552,11 @@ def run(model, state, positions, input_ids, input_ids_global, forward_batch, cap
     if input_ids_global is not None and input_ids_global is not input_ids:
         live.append(input_ids_global)
     key = (kind, tuple((t.dtype, tuple(t.shape)) for t in live))
+    if dspark_layers:
+        key += (dspark_layers,)  # [cpdsg]
     g = _graphs.get(key)
     if g is None:
-        g = _capture(model, key, live, kind, len(leaves), forward_batch)
+        g = _capture(model, key, live, kind, len(leaves), forward_batch, dspark_layers)
         if g is None:
             return None
     for b, t in zip(g.static, live):
@@ -534,11 +587,18 @@ def run(model, state, positions, input_ids, input_ids_global, forward_batch, cap
         if backend is not None:
             backend.forward_metadata = live_meta
     out = g.outputs
+    if dspark_layers:
+        dspark_aux.extend(out[2:])  # [cpdsg]
     if _st["checks"] < _CHECK:
         _check(model, g, live, forward_batch, out)
     _st["replays"] += 1
     _st["host_ms"] += (time.perf_counter() - t0) * 1e3
     n = _st["replays"]
+    if dspark_layers:
+        _st["dspark"] = _st.get("dspark", 0) + 1
+        if _st["dspark"] == 1:
+            logger.warning("[cpdsg] first tail graph replay of a DSpark target extend (%d local rows, aux layers %s)",
+                           live[0].shape[0], list(dspark_layers))
     if n == 1 or n % _LOG_EVERY == 0 or (_TIMING and n in (50, 200)):
         logger.warning(
             "[s13tg] replays %d, mean host %.2f ms per tail, skipped %s%s",

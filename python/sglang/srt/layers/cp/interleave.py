@@ -28,6 +28,7 @@ After all-gather, tokens are restored to the original order:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
@@ -52,6 +53,13 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+
+# [cpds] SGLANG_DSV41_HIP_PREFILL_CP_DSPARK=1: a tail-layout gather (gather_index set) takes exactly the layout's padded
+# local rows, so a tensor of another layout raises instead of being gathered.
+_CPDS_STRICT = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in (
+    "1",
+    "true",
+) and os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_DSPARK", "0").lower() in ("1", "true")
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -299,6 +307,16 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             )
 
         physical_rank_len = max(metadata.per_rank_actual_token)
+        if (
+            _CPDS_STRICT
+            and metadata.gather_index is not None
+            and x.shape[0] != physical_rank_len
+        ):  # [cpds]
+            raise RuntimeError(
+                "Interleave CP gather of a tail layout received another layout's rows: "
+                f"rank={self.cp_rank}, got={x.shape[0]}, expected={physical_rank_len}, "
+                f"total={total_tokens}, cp_size={self.cp_size}."
+            )
         if physical_rank_len == 0:
             return x.new_empty((0, *x.shape[1:]))
 

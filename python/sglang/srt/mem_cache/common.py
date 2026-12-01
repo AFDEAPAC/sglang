@@ -204,12 +204,29 @@ def _req_radix_key(
         key_limit = (
             max_prefix_len if key_limit is None else min(key_limit, max_prefix_len)
         )
+    if reprefill_tail:
+        key_limit = _cap_prompt_logprob_reader(req, key_limit)
     return RadixKey(
         token_ids=token_ids,
         extra_key=req.extra_key,
         limit=key_limit,
         cache_salt=req.cache_salt,
     )
+
+
+def _cap_prompt_logprob_reader(req: Req, key_limit: Optional[int]) -> Optional[int]:
+    # A request that returns prompt logprobs runs every extend row through the
+    # bounded-replay layers with plain windows, so its first rows read the reused
+    # prefix's last window, which a bounded writer computed under a truncated
+    # window or never wrote. Re-prefill tokens in front of its first scored row.
+    reprefill = envs.SGLANG_RADIX_LOGPROB_REPREFILL_TOKENS.get()
+    if reprefill <= 0 or not req.return_logprob:
+        return key_limit
+    start = req.logprob_start_len
+    if not 0 <= start < len(req.origin_input_ids):
+        return key_limit
+    cap = max(0, start - reprefill)
+    return cap if key_limit is None else min(key_limit, cap)
 
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:

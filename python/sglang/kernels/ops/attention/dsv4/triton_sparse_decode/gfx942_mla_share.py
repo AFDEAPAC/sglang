@@ -20,11 +20,16 @@ logger = logging.getLogger(__name__)
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sparse_mla_share_gfx942.hip")
 _MIN_T = int(os.environ.get("SGLANG_GFX942_HIP_SPARSE_MLA_SHARE_MIN_T", "0"))
 _CHECK = int(os.environ.get("SGLANG_GFX942_HIP_SPARSE_MLA_SHARE_CHECK", "0"))
+# [s27pv] SGLANG_GFX942_HIP_SPARSE_MLA_SHARE_DSPLIT=1: the kernel built with the dim-split PV (SHARE_DSPLIT)
+_DSPLIT = os.environ.get("SGLANG_GFX942_HIP_SPARSE_MLA_SHARE_DSPLIT", "0") == "1"
 _HEADS = 64
 _kernel = None
 _aux: dict = {}
 _checked = 0
 _logged = False
+# [s27ai] gfx942_head_graph's attention break (SGLANG_GFX942_HEAD_GRAPH_ATTN_INPLACE) puts its static output rows
+# here; the next prefill() whose output has exactly that layout writes them instead of a new tensor (one use)
+OUT_TARGET = [None]
 
 
 class _ArgsS(ctypes.Structure):
@@ -48,8 +53,11 @@ def _load():
             from sglang.kernels.jit.utils.hipcc import HipKernel, check_hip, hip_lib, hipcc_path
 
             co = os.path.join(tempfile.mkdtemp(prefix="sglang_sparse_mla_share_"), "k.co")
-            subprocess.run([hipcc_path(), "--genco", "--offload-arch=gfx942", "-O3", "-o", co, _SRC],
+            flags = ["-DSHARE_DSPLIT=1"] if _DSPLIT else []  # [s27pv]
+            subprocess.run([hipcc_path(), "--genco", "--offload-arch=gfx942", "-O3", *flags, "-o", co, _SRC],
                            check=True, capture_output=True)
+            if _DSPLIT:
+                logger.warning("[s27pv] shared-gather MLA kernel built with the dim-split PV (SHARE_DSPLIT=1)")
             mod = ctypes.c_void_p()
             check_hip(hip_lib().hipModuleLoad(ctypes.byref(mod), co.encode()), "load")
             _kernel = HipKernel(mod, "sparse_mla_prefill_share_gfx942")
@@ -78,7 +86,16 @@ def prefill(q, kv_m, idx_main, len_main, kv_e, idx_extra, len_extra, sm_scale, b
     if kernel is None:
         return None
     device = q.device
-    output = torch.empty(total_tokens, h_q, 512, dtype=torch.bfloat16, device=device)
+    output = OUT_TARGET[0]  # [s27ai]
+    OUT_TARGET[0] = None
+    if (
+        output is None
+        or output.device != device
+        or output.dtype != torch.bfloat16
+        or tuple(output.shape) != (total_tokens, h_q, 512)
+        or not output.is_contiguous()
+    ):
+        output = torch.empty(total_tokens, h_q, 512, dtype=torch.bfloat16, device=device)
     lse = torch.empty(total_tokens, h_q, dtype=torch.float32, device=device)
     sink = attn_sink.float().contiguous() if attn_sink is not None else None
     if inv_rope is not None:

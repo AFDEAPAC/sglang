@@ -76,6 +76,7 @@ from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
 from sglang.srt.layers.cp.utils import (
+    cp_gather_after_forward,  # [cpds]
     cp_gather_full_sequence_states,
     cp_materialize_global_token_order,
     is_cp_active,
@@ -4425,6 +4426,7 @@ class DeepseekV4Model(nn.Module):
                         forward_batch,
                         capture_dspark,
                         tail,
+                        dspark_aux=dspark_aux_hidden_states,  # [cpdsg]
                     )
                     if _s13tg_state is not None:
                         state = _s13tg_state
@@ -5289,6 +5291,101 @@ class DeepseekV4ForCausalLM(nn.Module):
                 if tail.real_rows_count is not None
                 else tail.token_indices
             )
+        return output
+
+    # [cpds] sglang #47406: under prefill CP a DSpark extend's body returns its bounded-replay tail rows in the tail's
+    # own CP layout. EagerRunner._execute_extend_cp hands that output here (SGLANG_DSV41_HIP_PREFILL_CP_DSPARK=1).
+    def _get_dspark_prefill_tail(self, forward_batch):
+        if (
+            self.capture_aux_hidden_states
+            and self.model.late_layer_start is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            return get_attn_backend().tail_forward_metadata.late_layer_tail
+        return None
+
+    def postprocess_cp_output(self, hidden_states, forward_batch):
+        """Gather a CP extend's compact tail rows with the tail's layout, then run the logits and give the DSpark KV
+        injection the rows' global extend indices. None when the body returned full rows (no tail): the caller
+        gathers those with the main layout."""
+        tail = self._get_dspark_prefill_tail(forward_batch)
+        if tail is None:
+            return None
+        if tail.cp_metadata is None or tail.global_token_indices is None:
+            raise RuntimeError("CP bounded replay output is missing its tail layout")
+        (hidden_states, _pre_hc_head), aux_hidden_states = hidden_states
+        full_cp_metadata = forward_batch.attn_cp_metadata
+        forward_batch.attn_cp_metadata = tail.cp_metadata
+        try:
+            stream = torch.cuda.current_stream()
+            hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
+            if aux_hidden_states is not None:
+                aux_hidden_states = cp_gather_after_forward(
+                    aux_hidden_states, forward_batch, stream
+                )
+        finally:
+            forward_batch.attn_cp_metadata = full_cp_metadata
+        # pre_hc_head stays local: with aux states the logits never read it (sglang #45096).
+        return self._postprocess_output(
+            ((hidden_states, None), aux_hidden_states),
+            forward_batch.input_ids,
+            forward_batch,
+        )
+
+    def _postprocess_output(self, hidden_states, input_ids, forward_batch):
+        """forward()'s tail handling, also for rows gathered into compact global request order
+        (tail.global_token_indices); without those it uses the rank-local / graph tail selector."""
+        aux_hidden_states = None
+        if self.capture_aux_hidden_states:
+            hidden_states, aux_hidden_states = hidden_states
+        hidden_states, pre_hc_head = hidden_states
+
+        logits_metadata = forward_batch
+        tail = self._get_dspark_prefill_tail(forward_batch)
+        token_indices = None
+        if tail is not None:
+            token_indices = tail.global_token_indices
+            if token_indices is not None:
+                input_ids = input_ids[token_indices]
+            else:
+                input_ids = tail.rows(input_ids)
+                token_indices = tail.token_indices
+            if tail.real_rows_count is not None:
+                n = tail.real_rows_count
+                input_ids = input_ids[:n]
+                hidden_states = hidden_states[:n]
+                if pre_hc_head is not None:
+                    pre_hc_head = pre_hc_head[:n]
+                token_indices = token_indices[:n]
+                if aux_hidden_states is not None:
+                    aux_hidden_states = aux_hidden_states[:n]
+            logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            logits_metadata.extend_seq_lens = tail.extend_seq_lens
+            logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
+            logits_metadata.extend_logprob_start_lens_cpu = (
+                [
+                    min(start, t)
+                    for start, t in zip(
+                        forward_batch.extend_logprob_start_lens_cpu,
+                        tail.extend_seq_lens_cpu,
+                    )
+                ]
+                if forward_batch.return_logprob
+                else tail.extend_seq_lens_cpu
+            )
+
+        output = self.logits_processor(
+            input_ids,
+            hidden_states,
+            self.lm_head,
+            logits_metadata,
+            aux_hidden_states,
+            hidden_states_before_norm=(
+                None if aux_hidden_states is not None else pre_hc_head
+            ),
+        )
+        if tail is not None:
+            output.hidden_states_token_indices = token_indices
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:

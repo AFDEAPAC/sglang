@@ -83,6 +83,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# [s27sf] SGLANG_GFX942_PREFILL_STREAM_FIRST=1: a request finished by its prefill streams its output before its
+# KV row is released (the release follows in the same process_batch_result_prefill call)
+_s27sf_on = __import__("os").environ.get("SGLANG_GFX942_PREFILL_STREAM_FIRST", "0") == "1"
+
+
 def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
     """Return the padded per-request width in flattened speculative output."""
     stride = result.speculative_output_stride
@@ -261,6 +266,7 @@ class SchedulerBatchResultProcessor:
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
         skip_stream_req = None
+        s27sf_pending = []  # [s27sf] (request, checkpoint) released after stream_output
         self.token_to_kv_pool_allocator.free_group_begin()
 
         if self.is_generation:
@@ -384,11 +390,18 @@ class SchedulerBatchResultProcessor:
                             self.hisparse_coordinator.request_finished(req)
                         if batch.decoding_reqs and req in batch.decoding_reqs:
                             self._prepare_kv_cache_release(req)
-                        release_kv_cache(
-                            req,
-                            self.tree_cache,
-                            checkpoint=discard_finish_reason is None,
-                        )
+                        if (
+                            _s27sf_on
+                            and not (batch.decoding_reqs and req in batch.decoding_reqs)
+                            and not get_memory().enable_hisparse
+                        ):
+                            s27sf_pending.append((req, discard_finish_reason is None))  # [s27sf]
+                        else:
+                            release_kv_cache(
+                                req,
+                                self.tree_cache,
+                                checkpoint=discard_finish_reason is None,
+                            )
                         req.time_stats.set_completion_time()
                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:
                         checkpoint_kv_cache(req, self.tree_cache)
@@ -498,10 +511,19 @@ class SchedulerBatchResultProcessor:
                     req.inflight_middle_chunks -= 1
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
-        self.token_to_kv_pool_allocator.free_group_end()
-        self.output_streamer.stream_output(
-            batch.reqs, batch.return_logprob, skip_stream_req
-        )
+        if s27sf_pending:
+            # [s27sf] the output goes to the detokenizer first, then the finished requests' KV rows are released
+            self.output_streamer.stream_output(
+                batch.reqs, batch.return_logprob, skip_stream_req
+            )
+            for req, checkpoint in s27sf_pending:
+                release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+            self.token_to_kv_pool_allocator.free_group_end()
+        else:
+            self.token_to_kv_pool_allocator.free_group_end()
+            self.output_streamer.stream_output(
+                batch.reqs, batch.return_logprob, skip_stream_req
+            )
 
         can_run_cuda_graph = result.can_run_cuda_graph
         # None on decode->extend converted batches; they are decode work and

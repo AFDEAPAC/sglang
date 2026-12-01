@@ -56,7 +56,8 @@ logger = logging.getLogger(__name__)
 
 # Adjacent pieces are merged up to this size; tiny inputs only add per-input
 # overhead in encode_batch.
-_MIN_CHUNK_CHARS = 2048
+# [s15pc] SGLANG_GFX942_PROMPT_ENCODE_MIN_CHUNK: smaller pieces, more of them in parallel (the cut points do not change)
+_MIN_CHUNK_CHARS = int(os.environ.get("SGLANG_GFX942_PROMPT_ENCODE_MIN_CHUNK", "") or 2048)
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.

@@ -71,6 +71,16 @@ struct __attribute__((packed)) ArgsS {
 #ifndef SHARE_PRIO
 #define SHARE_PRIO 0
 #endif
+// [s27pv] SHARE_DSPLIT=1 (SGLANG_GFX942_HIP_SPARSE_MLA_SHARE_DSPLIT=1): dim-split PV. QK^T and the online softmax stay
+// per head group; each wave puts its tile's P (A operand, by lane) and alpha into LDS and, after one more barrier, wave
+// (sp, dq = hg) accumulates the dims of chunks 2 dq, 2 dq + 1 (dq 3: chunk 6 + rope) for all 64 heads, so a V chunk is
+// dequantized by one wave of the split instead of four. Same operands and order per output element as pv_tile.
+#ifndef SHARE_DSPLIT
+#define SHARE_DSPLIT 0
+#endif
+#if SHARE_DSPLIT && (SHARE_STAGE || SHARE_SKEW)
+#error "SHARE_DSPLIT needs the lockstep LDS-DMA loop (SHARE_STAGE=0, SHARE_SKEW=0)"
+#endif
 
 constexpr int ROW = 148;               // dwords per key row
 constexpr int STEP_DW = 32 * ROW;      // one tile-step: 16 rows per split
@@ -516,10 +526,138 @@ __device__ __forceinline__ void merge_rounds(const f32x4 (&o)[32], f32x4* ex, ui
     }
 }
 
+#if SHARE_DSPLIT
+// [s27pv] PV of one tile for the wave of dim quarter dq: o[8 hh + 4 jj + k] = heads 16 hh + 4 g + i, dims
+// 64 (2 dq + jj) + 4 n + k (chunk 7 = rope dims 448 + 4 n + k). pp = the split's P [4 head groups][64 lanes], pal = its
+// alpha [4][16 heads]. The rescale, the V dequant (truncated to bf16) and the MFMAs are pv_tile's, per element. dq stays a
+// runtime value: one copy per dq (a switch over templates) spills ~200 VGPRs, this form 15 (the stock kernel 18).
+__device__ __forceinline__ void pv_tile_dsplit(const uint32_t* kt, const uint64_t* pp, const float* pal, f32x4 (&o)[32],
+                                               int n, int g, int dq, int lane) {
+#pragma unroll
+    for (int hh = 0; hh < 4; ++hh) {
+        float al[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) al[i] = pal[hh * 16 + 4 * g + i];
+        if (__any(al[0] != 1.f || al[1] != 1.f || al[2] != 1.f || al[3] != 1.f)) {
+#pragma unroll
+            for (int blk = 0; blk < 8; ++blk)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o[8 * hh + blk][i] *= al[i];
+        }
+    }
+    SB();
+#pragma unroll
+    for (int jj = 0; jj < 2; ++jj) {
+        const int c = 2 * dq + jj;
+        i16x4 vb[4];
+        if (c < 7) {
+            u32x2 sc[4];
+            uint32_t vx[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sc[i] = *(const u32x2*)(kt + (4 * g + i) * ROW + 144);
+                vx[i] = kt[(4 * g + i) * ROW + 16 * c + n];
+            }
+            float v[4][4];
+            const int sh = 8 * (c & 3);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t ew = (c < 4 ? sc[i][0] : sc[i][1]) >> sh;
+                const float e = pow2_e8m0(ew & 0xffu);
+                const f32x2 lo = __builtin_amdgcn_cvt_pk_f32_fp8((int)vx[i], false) * e;
+                const f32x2 hi = __builtin_amdgcn_cvt_pk_f32_fp8((int)vx[i], true) * e;
+                v[i][0] = lo[0];
+                v[i][1] = lo[1];
+                v[i][2] = hi[0];
+                v[i][3] = hi[1];
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                vb[k] = bf16x4(__builtin_amdgcn_perm(__float_as_uint(v[1][k]), __float_as_uint(v[0][k]), 0x07060302u),
+                               __builtin_amdgcn_perm(__float_as_uint(v[3][k]), __float_as_uint(v[2][k]), 0x07060302u));
+        } else {
+            u32x2 r[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) r[i] = *(const u32x2*)(kt + (4 * g + i) * ROW + 112 + 2 * n);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t sel = (k & 1) ? 0x07060302u : 0x05040100u;
+                vb[k] = bf16x4(__builtin_amdgcn_perm(r[1][k / 2], r[0][k / 2], sel),
+                               __builtin_amdgcn_perm(r[3][k / 2], r[2][k / 2], sel));
+            }
+        }
+#pragma unroll
+        for (int hh = 0; hh < 4; ++hh) {
+            const i16x4 pa = __builtin_bit_cast(i16x4, pp[hh * 64 + lane]);
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                o[8 * hh + 4 * jj + k] =
+                    __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(pa, vb[k], o[8 * hh + 4 * jj + k], 0, 0, 0);
+        }
+        SBPV();
+    }
+}
+
+// [s27pv] The split merge of the dim-split layout in four rounds: wave (SP, dq) merges head groups 2 SP, 2 SP + 1 of its
+// two chunks, its partner (wave ^ 4) head groups 2 (1 - SP), 2 (1 - SP) + 1; in round r each publishes the four blocks
+// the other merges. The merge (with merge_rounds' contraction per chunk) and inverse-RoPE arithmetic are merge_rounds'.
+template <int SP>
+__device__ __forceinline__ void merge_rounds_dsplit(const f32x4 (&o)[32], f32x4* ex, const ArgsS& a, const float* w,
+                                                    const float (&fr)[4], int wave, int dq, int lane, int n, int g,
+                                                    int t) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int jj = r & 1;
+        const int hm = 2 * SP + (r >> 1);          // head group this wave merges
+        const int hp = 2 * (1 - SP) + (r >> 1);    // head group the partner merges (same chunk)
+        const int cm = 2 * dq + jj;                // chunk 0-6, 7 = rope
+        if (r > 0) barrier_lds();   // the partner has read this wave's previous blocks
+#pragma unroll
+        for (int k = 0; k < 4; ++k) ex[(wave * 4 + k) * 64 + lane] = o[8 * hp + 4 * jj + k];
+        barrier_lds();
+        f32x4 x[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) x[k] = ex[((wave ^ 4) * 4 + k) * 64 + lane];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float s0 = w[hm * 16 + 4 * g + i], s1 = w[64 + hm * 16 + 4 * g + i];
+            float c[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                // merge_rounds contracts split 0's chunks (0, 1, 4, 5) as fma(s0, O0, s1 O1) and split 1's (2, 3, 6, 7) as
+                // fma(s1, O1, s0 O0); the same forms per chunk keep the output bit-identical
+                const float o0 = SP == 0 ? o[8 * hm + 4 * jj + k][i] : x[k][i];
+                const float o1 = SP == 0 ? x[k][i] : o[8 * hm + 4 * jj + k][i];
+                c[k] = (cm & 2) ? __builtin_fmaf(s1, o1, s0 * o0) : __builtin_fmaf(s0, o0, s1 * o1);
+            }
+            if (cm == 7 && a.inv_rope) {
+                float rr[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) rr[j] = __uint_as_float(rne_bf16_bits(c[j]) << 16);
+                c[0] = rr[0] * fr[0] + rr[1] * fr[1];
+                c[1] = rr[1] * fr[0] - rr[0] * fr[1];
+                c[2] = rr[2] * fr[2] + rr[3] * fr[3];
+                c[3] = rr[3] * fr[2] - rr[2] * fr[3];
+            }
+            uint16_t* row = a.out + (size_t)t * a.o_t + (size_t)(16 * hm + 4 * g + i) * a.o_h;
+            const int dim = cm < 7 ? 64 * cm + 4 * n : 448 + 4 * n;
+            *(u32x2*)(row + dim) = u32x2{rne_bf16_bits(c[0]) | (rne_bf16_bits(c[1]) << 16),
+                                         rne_bf16_bits(c[2]) | (rne_bf16_bits(c[3]) << 16)};
+        }
+    }
+}
+#endif
+
 extern "C" __global__ void __launch_bounds__(512) sparse_mla_prefill_share_gfx942(ArgsS a) {
     __shared__ __attribute__((aligned(16))) uint32_t s_kv[NBUF * STEP_DW];   // tile-steps; then the epilogue's exchange
     __shared__ __attribute__((aligned(16))) uint32_t s_idx[8][2][4];         // per wave: two slots of its 4 key indices
     __shared__ float s_l[4][2][16];             // epilogue: lse of each split by head group and head
+#if SHARE_DSPLIT
+    __shared__ __attribute__((aligned(16))) uint64_t s_p[2][4][64];   // [s27pv] the tile's P by split / head group / lane
+    __shared__ float s_al[2][4][16];            // the tile's alpha by split / head group / head
+    __shared__ float s_lt[2][4][16];            // epilogue: l by split / head group / head
+    __shared__ float s_w[2][4][16];             // epilogue: merge weight of split 0 / 1 by head group / head
+#endif
     const int lane = threadIdx.x & 63;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
     const int sp = wave >> 2, hg = wave & 3, q4 = wave & 3;
@@ -737,7 +875,14 @@ extern "C" __global__ void __launch_bounds__(512) sparse_mla_prefill_share_gfx94
         const SoftSt st = qk_softmax(kt, qop, c_nope, c_rope, n, g, m_run, l_run, a, job, q4, lane);
         TSTAMP(tp1);
         tacc[2] += tp1 - tp0;
+#if SHARE_DSPLIT
+        s_p[sp][hg][lane] = __builtin_bit_cast(uint64_t, st.pa4);   // [s27pv]
+        if (g == 0) s_al[sp][hg][n] = st.alpha;
+        barrier_lds();   // the split's four head groups' P and alpha of this tile are in LDS
+        pv_tile_dsplit(kt, &s_p[sp][0][0], &s_al[sp][0][0], o, n, g, hg, lane);
+#else
         pv_tile(kt, st, o, n, g, a, job, q4, lane);
+#endif
         TSTAMP(tp0);
         tacc[3] += tp0 - tp1;
     }
@@ -752,6 +897,76 @@ extern "C" __global__ void __launch_bounds__(512) sparse_mla_prefill_share_gfx94
 #undef TILE
 #undef LIVE
 
+#if SHARE_DSPLIT
+    // ---- [s27pv] epilogue of the dim-split layout: this wave holds the dims of chunks 2 hg, 2 hg + 1 of all 64 heads of
+    // its split; normalization, merge weights, lse and inverse RoPE are the fused kernel's arithmetic, per element
+    constexpr float INF_T = 1e30f;
+    {
+        float l_tot = l_run + __shfl_xor(l_run, 16);
+        l_tot += __shfl_xor(l_tot, 32);
+        if (g == 0) {
+            s_l[hg][sp][n] = l_tot > 0.f ? (m_run + log2f(l_tot)) * 0.6931471805599453f : INFINITY;
+            s_lt[sp][hg][n] = l_tot;
+        }
+    }
+    barrier_lds();   // s_l / s_lt complete; every wave is past its last tile, so s_kv is free
+#pragma unroll
+    for (int hh = 0; hh < 4; ++hh) {
+        float inv[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float lh = s_lt[sp][hh][4 * g + i];
+            inv[i] = lh > 0.f ? 1.f / lh : 0.f;
+        }
+#pragma unroll
+        for (int blk = 0; blk < 8; ++blk)
+            o[8 * hh + blk] = f32x4{o[8 * hh + blk][0] * inv[0], o[8 * hh + blk][1] * inv[1],
+                                    o[8 * hh + blk][2] * inv[2], o[8 * hh + blk][3] * inv[3]};
+    }
+    {
+        const int head0 = 16 * hg;
+        float sink = 0.f;
+        if (a.has_sink) sink = a.sink[head0 + n];
+        const float l0 = s_l[hg][0][n], l1 = s_l[hg][1][n];
+        const bool v0 = fabsf(l0) < INF_T, v1 = fabsf(l1) < INF_T;
+        const float mx = fmaxf(v0 ? l0 : -INFINITY, v1 ? l1 : -INFINITY);
+        const float e0 = v0 ? exp2f((l0 - mx) * LOG2E) : 0.f;
+        const float e1 = v1 ? exp2f((l1 - mx) * LOG2E) : 0.f;
+        const float sum = e0 + e1;
+        const bool none = sum == 0.f;
+        const float sum_safe = none ? 1.f : sum;
+        const float clse = none ? INFINITY : mx + log2f(sum_safe) / LOG2E;
+        float sink_scale = 1.f;
+        if (a.has_sink) {
+            const bool lonely = clse > INF_T;
+            const float diff = fminf(fmaxf(sink - (lonely ? 0.f : clse), -100.f), 100.f);
+            const float ed = lonely ? 0.f : exp2f(diff * LOG2E);
+            sink_scale = lonely ? 1.f : 1.f / (1.f + ed);
+        }
+        const float w0 = none ? 0.f : (e0 / sum_safe) * sink_scale;
+        const float w1 = none ? 0.f : (e1 / sum_safe) * sink_scale;
+        if (!SHARE_TIMING && sp == 0 && g == 0) a.lse[(size_t)t * a.lse_t + (size_t)(head0 + n) * a.lse_h] = clse;
+        if (sp == 0 && g == 0) {
+            s_w[0][hg][n] = w0;
+            s_w[1][hg][n] = w1;
+        }
+    }
+    float fr[4] = {0.f, 0.f, 0.f, 0.f};
+    if (hg == 3 && a.inv_rope) {   // the dq 3 waves hold the rope dims
+        const int64_t pos = a.pos_i64 ? ((const int64_t*)a.pos)[t] : (int64_t)((const int32_t*)a.pos)[t];
+        const float* frp = a.freqs + pos * a.fr_pos + (int64_t)(4 * n) * a.fr_d;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) fr[j] = frp[j * a.fr_d];
+    }
+    barrier_lds();   // s_w complete
+    {
+        f32x4* ex = reinterpret_cast<f32x4*>(s_kv);
+        if (sp == 0)
+            merge_rounds_dsplit<0>(o, ex, a, &s_w[0][0][0], fr, wave, hg, lane, n, g, t);
+        else
+            merge_rounds_dsplit<1>(o, ex, a, &s_w[0][0][0], fr, wave, hg, lane, n, g, t);
+    }
+#else
     // ---- epilogue: merge the two splits of every head (the fused kernel's arithmetic)
     constexpr float INF_T = 1e30f;
     const int head0 = 16 * hg;
@@ -812,4 +1027,5 @@ extern "C" __global__ void __launch_bounds__(512) sparse_mla_prefill_share_gfx94
         merge_rounds<0>(o, ex, orow, a, s0, s1, fr, wave, lane, n, g);
     else
         merge_rounds<1>(o, ex, orow, a, s0, s1, fr, wave, lane, n, g);
+#endif
 }

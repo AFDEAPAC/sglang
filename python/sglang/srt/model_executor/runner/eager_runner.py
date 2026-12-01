@@ -91,6 +91,23 @@ _CP_EARLY_EMBED = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in 
     "1",
     "true",
 ) and os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_EARLY_EMBED", "0").lower() in ("1", "true")
+# [cpds] SGLANG_DSV41_HIP_PREFILL_CP_DSPARK=1: a DSpark CP extend under decoder SWA bounded replay returns its compact
+# tail rows in the tail's own CP layout; the model's postprocess_cp_output gathers them with that layout (sglang #47406).
+_CP_DSPARK = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in (
+    "1",
+    "true",
+) and os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_DSPARK", "0").lower() in ("1", "true")
+
+
+def _cpds_check_full_rows(hidden_states, forward_batch) -> None:
+    """[cpds] Without a compact tail the body's rows are the main layout's padded local shard."""
+    rows = hidden_states[0] if isinstance(hidden_states, (tuple, list)) else hidden_states
+    want = forward_batch.attn_cp_metadata.per_rank_actual_token[get_parallel().attn_cp_rank]
+    if rows.shape[0] != want:
+        raise RuntimeError(
+            f"[cpds] CP extend output has {rows.shape[0]} local rows, the main CP layout {want}: "
+            "the body returned rows of another layout"
+        )
 
 
 def _cp_gather_last_rows(local: torch.Tensor, forward_batch) -> torch.Tensor:
@@ -455,6 +472,15 @@ class EagerRunner(BaseRunner):
                 if capture_aux_hidden_states
                 else hidden_states
             )
+
+        if _CP_DSPARK and aux_hidden_states is not None:
+            # [cpds] compact DSpark tail rows: the model gathers them with the tail's own layout
+            postprocess = getattr(model, "postprocess_cp_output", None)
+            if postprocess is not None:
+                output = postprocess((hidden_states, aux_hidden_states), forward_batch)
+                if output is not None:
+                    return output
+            _cpds_check_full_rows(hidden_states, forward_batch)
 
         stream = torch.cuda.current_stream()
         capture = getattr(forward_batch, "capture_hidden_mode", None)

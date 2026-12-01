@@ -28,6 +28,59 @@ DEFAULT_DFLASH_MASK_TOKEN = "<|MASK|>"
 
 logger = logging.getLogger(__name__)
 
+# [topp-nosort] SGLANG_DSPARK_TOPP_NOSORT picks the HIP top-k / top-p renorm of the speculative
+# verify instead of renorm_triton's vocabulary-wide torch.sort: 1 / on / nosort = sort-free pivot
+# search, chunk = the same sort over row chunks of bounded scratch (same output), verify = chunk
+# with the sort-free result compared and logged, 0 / off / unset = renorm_triton.
+# SGLANG_DSPARK_TOPP_NOSORT_FILE=<path> (A/B tests) reads the mode from that file every 0.5 s;
+# switch it only while the server is idle, or TP ranks may disagree for a step.
+import functools as _topp_functools
+import os as _topp_os
+import time as _topp_time
+
+from sglang.srt.utils import is_hip as _topp_is_hip
+
+_TOPP_IS_HIP = _topp_is_hip()
+_TOPP_NOSORT = {"mode": None, "at": 0.0, "warned": False}
+
+
+def _topp_nosort_fn(kind: str, probs: torch.Tensor):
+    if not _TOPP_IS_HIP or not probs.is_cuda:
+        return None
+    path = _topp_os.environ.get("SGLANG_DSPARK_TOPP_NOSORT_FILE")
+    now = _topp_time.monotonic()
+    if _TOPP_NOSORT["mode"] is None or (path and now - _TOPP_NOSORT["at"] > 0.5):
+        mode = _topp_os.environ.get("SGLANG_DSPARK_TOPP_NOSORT", "0")
+        if path:
+            try:
+                with open(path) as f:
+                    mode = f.read()
+            except OSError:
+                pass
+        mode = mode.strip().lower()
+        if mode != _TOPP_NOSORT["mode"]:
+            logger.info("[topp-nosort] SGLANG_DSPARK_TOPP_NOSORT mode %r", mode)
+        _TOPP_NOSORT.update(mode=mode, at=now)
+    mode = _TOPP_NOSORT["mode"]
+    if mode in ("", "0", "off", "false", "no"):
+        return None
+    from sglang.kernels.ops.sampling import renorm_nosort
+
+    if mode in ("1", "on", "true", "yes", "nosort"):
+        return getattr(renorm_nosort, kind + "_renorm_probs_nosort")
+    if mode in ("chunk", "chunked"):
+        return getattr(renorm_nosort, kind + "_renorm_probs_chunked")
+    if mode == "verify":
+        return _topp_functools.partial(
+            renorm_nosort.verify_renorm,
+            kind,
+            dump_dir=_topp_os.environ.get("SGLANG_DSPARK_TOPP_NOSORT_DUMP") or None,
+        )
+    if not _TOPP_NOSORT["warned"]:
+        _TOPP_NOSORT["warned"] = True
+        logger.warning("[topp-nosort] unknown SGLANG_DSPARK_TOPP_NOSORT=%r: sort path", mode)
+    return None
+
 _DFLASH_CHAIN_VERIFY_BUFFERS: dict[tuple[Optional[int], int], dict[str, Any]] = {}
 _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
     {
@@ -89,6 +142,9 @@ def _dflash_npu_top_k_top_p_renorm_prob(
 def _dflash_top_k_renorm_prob(
     probs: torch.Tensor, top_ks: torch.Tensor
 ) -> torch.Tensor:
+    nosort = _topp_nosort_fn("top_k", probs)
+    if nosort is not None:
+        return nosort(probs, top_ks)
     if top_k_renorm_prob is not None:
         return top_k_renorm_prob(probs, top_ks)
 
@@ -110,6 +166,9 @@ def _dflash_top_k_renorm_prob(
 def _dflash_top_p_renorm_prob(
     probs: torch.Tensor, top_ps: torch.Tensor
 ) -> torch.Tensor:
+    nosort = _topp_nosort_fn("top_p", probs)
+    if nosort is not None:
+        return nosort(probs, top_ps)
     if top_p_renorm_prob is not None:
         return top_p_renorm_prob(probs, top_ps)
     npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ps=top_ps)
