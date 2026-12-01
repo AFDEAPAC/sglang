@@ -207,6 +207,11 @@ from sglang.srt.utils.json_response import (
     orjson_response,
 )
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
+
+# [s15si] SGLANG_GFX942_SERVER_INFO_CACHE: /server_info from cached bytes while its inputs are unchanged
+_s15si = None
+if os.environ.get("SGLANG_GFX942_SERVER_INFO_CACHE", "0").lower() in ("1", "true"):
+    from sglang.srt.entrypoints import gfx942_server_info as _s15si
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.utils import get_exception_traceback
 from sglang.version import __version__
@@ -879,6 +884,23 @@ async def server_info():
 
     server_args = _global_state.tokenizer_manager.server_args
 
+    if _s15si is not None:
+        # [s15si] the bytes the code below would produce, from the cache while its inputs are unchanged
+        cached = _s15si.response(
+            build_server_info(server_args, _global_state.scheduler_info),
+            [
+                ("startup_time", _global_state.tokenizer_manager.startup_time),
+                ("internal_states", None),
+                ("version", __version__),
+                ("frontend", "python"),
+            ],
+            internal_states,
+            dumps_json,
+            redact_watermark_secrets,
+            msgspec_to_builtins,
+        )
+        if cached is not None:
+            return cached
     content = msgspec_to_builtins(
         redact_watermark_secrets(
             {

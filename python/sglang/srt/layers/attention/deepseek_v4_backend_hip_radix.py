@@ -871,6 +871,124 @@ class _GraphBucket(enum.Enum):
         raise NotImplementedError(f"unsupported {forward_mode=}")
 
 
+# [cpport] V4.1 prefill CP (interleave): the late-layer tail keeps the CP layout, and every
+# per-request row count read on this rank is the rank-local one.
+_DSV41_HIP_CP = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in ("1", "true")
+
+
+# [cp2] SGLANG_DSV41_HIP_PREFILL_CP_HOST_TAIL=1: the late-layer tail's CP layout from the CPU lengths.
+_DSV41_HIP_CP_HOST_TAIL = _DSV41_HIP_CP and os.environ.get(
+    "SGLANG_DSV41_HIP_PREFILL_CP_HOST_TAIL", "0"
+).lower() in ("1", "true")
+_CP_HOST_TAIL_CHECK = [int(os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_HOST_TAIL_CHECK", "0"))]
+
+
+def _cp_host_tail_check() -> bool:
+    if _CP_HOST_TAIL_CHECK[0] <= 0:
+        return False
+    _CP_HOST_TAIL_CHECK[0] -= 1
+    return True
+
+
+def _cp_tail_layout_host(forward_batch, extend_lens_cpu, tail_lens_cpu, device) -> dict:
+    """DeepseekV4AttnBackend._late_layer_tail_cp_layout from the CPU lengths: each request's tail is its
+    last tail_len extend rows, so every index is known on the host; they reach the device in one pinned
+    copy, without the device-to-host syncs of the tensor version."""
+    import numpy as np
+
+    from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
+
+    parallel = get_parallel()
+    cp_rank, cp_size = parallel.attn_cp_rank, parallel.attn_cp_size
+    ext = np.asarray(extend_lens_cpu, dtype=np.int64)
+    tail = np.asarray(tail_lens_cpu, dtype=np.int64)
+    total = int(tail.sum())
+    tail_start = np.cumsum(tail) - tail
+    rows = np.repeat(np.cumsum(ext) - tail - tail_start, tail) + np.arange(total, dtype=np.int64)
+    owner = rows % cp_size
+    counts = np.bincount(owner, minlength=cp_size)
+    max_local = int(counts.max())
+    order = np.argsort(owner, kind="stable")
+    slot = np.empty(total, dtype=np.int64)
+    slot[order] = np.arange(total, dtype=np.int64) - (np.cumsum(counts) - counts)[owner[order]]
+    local = np.flatnonzero(owner == cp_rank)
+    n_local = local.shape[0]
+    pad_rows = max_local - n_local
+    pad_start = total + int((max_local - counts[:cp_rank]).sum())
+    local_rows = rows[local]
+    packed = np.concatenate(
+        [
+            owner * max_local + slot,
+            local,
+            np.arange(pad_start, pad_start + pad_rows, dtype=np.int64),
+            (local_rows - cp_rank) // cp_size,
+            local_rows,
+        ]
+    )
+    dev = torch.from_numpy(packed).pin_memory().to(device, non_blocking=True)
+    local_positions = forward_batch.positions[dev[total + max_local + n_local :]]
+    if pad_rows:
+        local_positions = torch.cat([local_positions, local_positions.new_zeros(pad_rows)])
+    request = np.repeat(np.arange(len(tail_lens_cpu)), tail)
+    cp_metadata = InterleaveContextParallelMetadata(
+        per_rank_actual_token=[max_local] * cp_size,
+        max_rank_len=[max_local] * cp_size,
+        total_seq_lens=total,
+        bs=forward_batch.batch_size,
+        per_rank_logical_token=counts.tolist(),
+        gather_index=dev[:total],
+        local_index=dev[total : total + max_local],
+    )
+    return dict(
+        cp_metadata=cp_metadata,
+        local_token_indices=dev[total + max_local : total + max_local + n_local],
+        local_positions=local_positions,
+        local_lens_cpu=np.bincount(request[local], minlength=forward_batch.batch_size).tolist(),
+        pad_rows=pad_rows,
+    )
+
+
+def _cp_tail_layout_compare(host: dict, ref: dict) -> None:
+    hm, rm = host["cp_metadata"], ref["cp_metadata"]
+    same = (
+        host["pad_rows"] == ref["pad_rows"]
+        and list(host["local_lens_cpu"]) == list(ref["local_lens_cpu"])
+        and list(hm.per_rank_logical_token) == list(rm.per_rank_logical_token)
+        and list(hm.per_rank_actual_token) == list(rm.per_rank_actual_token)
+        and int(hm.total_seq_lens) == int(rm.total_seq_lens)
+        and torch.equal(hm.gather_index, rm.gather_index)
+        and torch.equal(hm.local_index, rm.local_index)
+        and torch.equal(host["local_token_indices"], ref["local_token_indices"])
+        and torch.equal(host["local_positions"], ref["local_positions"])
+    )
+    logger.warning(
+        "[cp2] host tail layout check: %s (tail rows %d, pad %d, local lens %s)",
+        "match" if same else "MISMATCH",
+        int(hm.total_seq_lens),
+        host["pad_rows"],
+        host["local_lens_cpu"][:4],
+    )
+
+
+def _cp_rank_extend_lens(metadata, forward_batch) -> List[int]:
+    tail = metadata.late_layer_tail
+    if _DSV41_HIP_CP and is_cp_active(forward_batch):
+        if tail is not None:
+            assert tail.local_lens_cpu is not None, "a CP tail without its CP layout"
+            return list(tail.local_lens_cpu)
+        from sglang.srt.layers.cp.interleave import interleave_rows_per_request
+
+        parallel = get_parallel()
+        return interleave_rows_per_request(
+            _as_int_list(forward_batch.extend_seq_lens_cpu),
+            parallel.attn_cp_rank,
+            parallel.attn_cp_size,
+        )
+    if tail is not None:
+        return tail.extend_seq_lens_cpu
+    return _as_int_list(forward_batch.extend_seq_lens_cpu)
+
+
 class DeepseekV4HipRadixBackend(
     AttentionBackend,
     C4IndexerBackendMixin,
@@ -891,6 +1009,7 @@ class DeepseekV4HipRadixBackend(
     forward_low_ratio_sources = DeepseekV4AttnBackend.forward_low_ratio_sources
     _forward_low_ratio_sources_cp = DeepseekV4AttnBackend._forward_low_ratio_sources_cp
     write_tail_source_kv = DeepseekV4AttnBackend.write_tail_source_kv
+    _late_layer_tail_cp_layout = DeepseekV4AttnBackend._late_layer_tail_cp_layout
     # No two-level candidates on HIP: the ratio-1/2 sources stay one eager break.
     low_ratio_prefill_graph = False
     # This attribute is used in python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.
@@ -1178,13 +1297,23 @@ class DeepseekV4HipRadixBackend(
         # token map skip an implicit D2H.
         exact_num_tokens: bool = True,
         forward_batch: Optional[ForwardBatch] = None,
+        cp_metadata=None,
     ) -> DSV4Metadata:
         padded_num_tokens = out_cache_loc.shape[0]
         cp_active = forward_batch is not None and is_cp_active(forward_batch)
         if cp_active:
-            cp_metadata = forward_batch.attn_cp_metadata
+            if cp_metadata is None:
+                cp_metadata = forward_batch.attn_cp_metadata
             assert cp_metadata is not None
             padded_num_tokens = sum(cp_metadata.per_rank_actual_token)
+            if (
+                _DSV41_HIP_CP
+                and swa_replay_start is not None
+                and swa_replay_start.shape[0] < padded_num_tokens
+            ):
+                swa_replay_start = F.pad(
+                    swa_replay_start, (0, padded_num_tokens - swa_replay_start.shape[0])
+                )
 
         from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
             ExpandPrefillCausally,
@@ -1236,7 +1365,12 @@ class DeepseekV4HipRadixBackend(
             exact_num_tokens=exact_num_tokens or host_proves_exact_num_tokens,
         )
         if cp_active:
-            core_attn_metadata.apply_cp_reindex(num_tokens=num_tokens)
+            core_attn_metadata.apply_cp_reindex(
+                num_tokens=num_tokens,
+                local_index=(
+                    getattr(cp_metadata, "local_index", None) if _DSV41_HIP_CP else None
+                ),
+            )
             if need_compress:
                 core_attn_metadata.init_flashmla_related()
         if attach_decode_streams:
@@ -1880,11 +2014,7 @@ class DeepseekV4HipRadixBackend(
                 refresh_low_ratio_prefill_workspaces(
                     metadata.low_ratio_indexer_metadata_by_ratio(),
                     metadata.fp4_low_ratio_prefill_workspaces,
-                    extend_lens=(
-                        metadata.late_layer_tail.extend_seq_lens_cpu
-                        if metadata.late_layer_tail is not None
-                        else _as_int_list(forward_batch.extend_seq_lens_cpu)
-                    ),
+                    extend_lens=_cp_rank_extend_lens(metadata, forward_batch),
                     max_context_len=self.max_context_len,
                     page8_ratios=self.token_to_kv_pool.low_ratio_index_k_page8_ratios(),
                 )
@@ -2184,13 +2314,22 @@ class DeepseekV4HipRadixBackend(
         self.forward_metadata = self._build_forward_metadata(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
         self._refresh_fp4_prefill_workspace(forward_batch)
-        self.tail_forward_metadata = (
-            self._build_late_layer_tail_metadata(forward_batch)
-            if self.enable_decoder_swa_bounded_replay
+        if (
+            _S15TM
+            and self.enable_decoder_swa_bounded_replay
             and not self.is_draft_worker
             and forward_batch.forward_mode.is_extend_without_speculative()
-            else None
-        )
+        ):
+            # [s15tm] built on the first read of tail_forward_metadata (the tail switch)
+            _s15tm_module.defer(self, forward_batch)
+        else:
+            self.tail_forward_metadata = (
+                self._build_late_layer_tail_metadata(forward_batch)
+                if self.enable_decoder_swa_bounded_replay
+                and not self.is_draft_worker
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                else None
+            )
 
     def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
         if not self.enable_decoder_swa_bounded_replay or self.is_draft_worker:
@@ -2261,8 +2400,33 @@ class DeepseekV4HipRadixBackend(
             token_indices=token_indices,
             contiguous_start=contiguous_start,
         )
-        tail_lens = torch.tensor(tail_lens_cpu, dtype=torch.int32, device=device)
+        if _S15TM:
+            # [s15tm] pinned and non-blocking: the deferred build runs while the stream is busy
+            tail_lens = torch.tensor(tail_lens_cpu, dtype=torch.int32, pin_memory=True).to(
+                device, non_blocking=True
+            )
+        else:
+            tail_lens = torch.tensor(tail_lens_cpu, dtype=torch.int32, device=device)
         num_tokens = sum(tail_lens_cpu)
+        cp_tail = None
+        if _DSV41_HIP_CP and is_cp_active(forward_batch):
+            if _DSV41_HIP_CP_HOST_TAIL:
+                cp_tail = _cp_tail_layout_host(
+                    forward_batch, extend_lens_cpu, tail_lens_cpu, device
+                )
+            if not _DSV41_HIP_CP_HOST_TAIL or _cp_host_tail_check():
+                global_rows = (
+                    token_indices
+                    if contiguous_start is None
+                    else torch.arange(contiguous_start, extend_lens_cpu[0], device=device)
+                )
+                ref_tail = self._late_layer_tail_cp_layout(
+                    forward_batch, global_rows, tail_lens
+                )
+                if _DSV41_HIP_CP_HOST_TAIL:
+                    _cp_tail_layout_compare(cp_tail, ref_tail)
+                else:
+                    cp_tail = ref_tail
         metadata = self.init_forward_metadata_prefill(
             max_seq_len=int(seq_lens_cpu.max().item()),
             req_pool_indices=forward_batch.req_pool_indices,
@@ -2274,6 +2438,8 @@ class DeepseekV4HipRadixBackend(
             extend_seq_lens_cpu=tail_lens_cpu,
             extend_start_loc=torch.cumsum(tail_lens, dim=0) - tail_lens,
             swa_replay_start=swa_replay_start,
+            forward_batch=forward_batch if cp_tail is not None else None,
+            cp_metadata=cp_tail["cp_metadata"] if cp_tail is not None else None,
         )
         request_layout = metadata.core_attn_metadata.request_window_layout
         swa_out_cache_loc = (
@@ -2295,14 +2461,30 @@ class DeepseekV4HipRadixBackend(
             contiguous_start=contiguous_start,
         )
         metadata.low_ratio_pos_i64 = positions.to(torch.int64)
-        metadata.late_layer_tail = LateLayerTail(
-            token_indices=token_indices,
-            positions=positions,
-            extend_seq_lens=tail_lens,
-            extend_seq_lens_cpu=tail_lens_cpu,
-            swa_out_cache_loc=swa_out_cache_loc,
-            contiguous_start=contiguous_start,
-        )
+        if cp_tail is None:
+            metadata.late_layer_tail = LateLayerTail(
+                token_indices=token_indices,
+                positions=positions,
+                extend_seq_lens=tail_lens,
+                extend_seq_lens_cpu=tail_lens_cpu,
+                swa_out_cache_loc=swa_out_cache_loc,
+                contiguous_start=contiguous_start,
+            )
+        else:
+            # Rows index this rank's extend; the KV stores and compressors take the
+            # global tail rows (swa_out_cache_loc, req_global, pos_global).
+            metadata.late_layer_tail = LateLayerTail(
+                token_indices=cp_tail["local_token_indices"],
+                positions=cp_tail["local_positions"],
+                extend_seq_lens=tail_lens,
+                extend_seq_lens_cpu=tail_lens_cpu,
+                swa_out_cache_loc=swa_out_cache_loc,
+                pad_rows=cp_tail["pad_rows"],
+                cp_metadata=cp_tail["cp_metadata"],
+                local_lens_cpu=cp_tail["local_lens_cpu"],
+                req_global=metadata.low_ratio_req_indices,
+                pos_global=metadata.low_ratio_pos_i64,
+            )
         self._refresh_fp4_prefill_workspace(forward_batch, metadata)
         return metadata
 
@@ -2320,9 +2502,26 @@ class DeepseekV4HipRadixBackend(
         window = self.token_to_kv_pool.request_window
         if window is not None:
             window.activate(tail_metadata.core_attn_metadata.request_window_layout)
+        tail = tail_metadata.late_layer_tail
+        if tail is not None and tail.cp_metadata is not None:
+            # The late layers' KV gathers, MoE gather/scatter and row counts follow the tail layout.
+            from sglang.srt.layers.dp_attention import (
+                get_local_dp_buffer_len,
+                set_local_dp_buffer_len,
+            )
+
+            saved = saved + (forward_batch.attn_cp_metadata, get_local_dp_buffer_len())
+            forward_batch.attn_cp_metadata = tail.cp_metadata
+            set_local_dp_buffer_len(sum(tail.cp_metadata.per_rank_actual_token))
         return saved
 
     def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
+        if len(saved) == 4:
+            from sglang.srt.layers.dp_attention import set_local_dp_buffer_len
+
+            forward_batch.attn_cp_metadata = saved[2]
+            set_local_dp_buffer_len(saved[3])
+            saved = saved[:2]
         self.forward_metadata, self.candidate_masks = saved
         self.tail_source_kv_layer_id = None
         window = self.token_to_kv_pool.request_window
@@ -3494,13 +3693,17 @@ class DeepseekV4HipRadixBackend(
                 self, layer, x, q_lora, pos, forward_batch=forward_batch
             )
         elif forward_batch.forward_mode.is_extend():
-            # HIP rejects V4.1 prefill CP, the only caller passing rows_per_request
-            assert rows_per_request is None, "V4.1 prefill CP is not supported on HIP"
+            # V4.1 prefill CP is the only caller passing rows_per_request.
+            assert rows_per_request is None or _DSV41_HIP_CP, (
+                "V4.1 prefill CP on HIP needs SGLANG_DSV41_HIP_PREFILL_CP=1"
+            )
             assert (
                 forward_batch.seq_lens_cpu is not None
                 and forward_batch.extend_seq_lens_cpu is not None
             ), "the HIP low-ratio prefill indexer needs the batch's CPU lengths"
-            low_ratio_index_topk_hip_extend(self, layer, x, q_lora, pos, forward_batch)
+            low_ratio_index_topk_hip_extend(
+                self, layer, x, q_lora, pos, forward_batch, rows_per_request=rows_per_request
+            )
         else:
             raise NotImplementedError(
                 f"low-ratio indexer for {forward_batch.forward_mode} on HIP"
@@ -3820,3 +4023,11 @@ def _match_num_queries(
             ],
             dim=0,
         )
+
+
+# [s15tm] SGLANG_GFX942_TAIL_META_ASYNC=1: tail_forward_metadata built at the tail switch (gfx942_tail_meta.py)
+_S15TM = os.environ.get("SGLANG_GFX942_TAIL_META_ASYNC", "0").lower() in ("1", "true")
+if _S15TM:
+    from sglang.srt.layers.attention import gfx942_tail_meta as _s15tm_module
+
+    _s15tm_module.install(DeepseekV4HipRadixBackend)

@@ -7,6 +7,7 @@ partition attention weights across CP ranks matching normal TP behavior.
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -18,6 +19,14 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
+
+# [cpport] V4.1 prefill CP on gfx942 (SGLANG_DSV41_HIP_PREFILL_CP)
+_DSV41_HIP_CP = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in ("1", "true")
+
+
+def _is_transposed_weight(t: torch.Tensor) -> bool:
+    """W8A8Fp8LinearMethod keeps weight.t() of a row-major (or preshuffled) [N, K] weight."""
+    return t.dim() == 2 and t.shape[1] > 1 and t.stride(0) == 1 and t.stride(1) == t.shape[0]
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -95,6 +104,27 @@ class CpDecodeAttnTpContext:
         logical = unshuffle_aiter_fp8_weight(tensor)
         return shuffle_weight(self._slice(logical, 1), layout=(16, 16))
 
+    def _slice_transposed_weight(self, tensor: torch.Tensor, dim: int) -> torch.Tensor:
+        """Slice weight.t() of an [N, K] weight on its logical dim (0 = N, 1 = K). The GEMM picks the
+        (16, 16) preshuffled layout from the shape, so the slice is preshuffled iff its own shape is."""
+        from aiter.ops.shuffle import shuffle_weight
+
+        from sglang.srt.layers.quantization.fp8_utils import (
+            unshuffle_aiter_fp8_weight,
+            use_aiter_bpreshuffle_gemm,
+        )
+
+        w = tensor.t()
+        n, k = w.shape
+        assert w.shape[dim] % self.decode_tp_size == 0, (tuple(w.shape), dim)
+        fp8 = w.element_size() == 1
+        if fp8 and use_aiter_bpreshuffle_gemm(n, k):
+            w = unshuffle_aiter_fp8_weight(w)
+        part = self._slice(w, dim).contiguous()
+        if fp8 and use_aiter_bpreshuffle_gemm(part.shape[0], part.shape[1]):
+            part = shuffle_weight(part, layout=(16, 16))
+        return part.t()
+
     # ==================== Unified activate/restore ====================
 
     def _activate(self, obj, attr_name: str, dim: int):
@@ -116,7 +146,9 @@ class CpDecodeAttnTpContext:
         cache_key = (id(obj), attr_name)
         cache = self._slice_cache.get(cache_key)
         if cache is None:
-            if (
+            if _DSV41_HIP_CP and attr_name == "weight" and _is_transposed_weight(raw):
+                sliced = self._slice_transposed_weight(raw, dim)
+            elif (
                 attr_name == "weight"
                 and dim == 1
                 and getattr(obj, "aiter_bpreshuffled", False)
@@ -158,8 +190,17 @@ class CpDecodeAttnTpContext:
 
         attrs = [(linear_instance, "weight", dim)]
         for scale_name in ("weight_scale_inv", "weight_scale"):
-            if getattr(linear_instance, scale_name, None) is not None:
-                attrs.append((linear_instance, scale_name, dim))
+            scale = getattr(linear_instance, scale_name, None)
+            if scale is None:
+                continue
+            # Per-tensor scales and a row-parallel weight's per-output-channel scale
+            # ([N, 1], FP8 PTPC) do not follow the K split.
+            if _DSV41_HIP_CP and (
+                scale.numel() == 1
+                or (dim == 1 and (scale.dim() < 2 or scale.shape[1] == 1))
+            ):
+                continue
+            attrs.append((linear_instance, scale_name, dim))
         return attrs
 
     # ==================== Context manager ====================

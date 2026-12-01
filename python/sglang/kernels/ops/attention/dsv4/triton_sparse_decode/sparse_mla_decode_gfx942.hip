@@ -43,6 +43,18 @@ struct __attribute__((packed)) Args {
     int32_t T, h_q, s_q, topk_main, topk_extra, per_split, cta_splits;
 };
 
+// Prefill with the split-K combine fused in: the CTA's two splits merge through LDS and write the bf16
+// output (sink, inverse RoPE) and the combined lse directly, in the Triton par-combine's arithmetic order.
+struct __attribute__((packed)) ArgsF {
+    Args a;
+    uint16_t* out;              // bf16 [T, h_q, 512]
+    float* lse;                 // [T, h_q]
+    const float* sink;          // [h_q] or null
+    const float* freqs;         // [positions, 64] interleaved (cos, sin)
+    const void* pos;            // [T] int64 or int32
+    int32_t o_t, o_h, lse_t, lse_h, fr_pos, fr_d, has_sink, inv_rope, pos_i64;
+};
+
 __device__ __forceinline__ float bf16_lo(uint32_t d) { return __uint_as_float(d << 16); }
 __device__ __forceinline__ float bf16_hi(uint32_t d) { return __uint_as_float(d & 0xffff0000u); }
 __device__ __forceinline__ float pow2_e8m0(uint32_t e) { return __uint_as_float(e << 23); }
@@ -470,13 +482,146 @@ __device__ __forceinline__ void qk_half(const QOps& s_q, int lane, const u32x4 (
     }
 }
 
+
+// Values the fused epilogue reads from global memory, loaded before the tile loop: the sink of head n and the
+// inverse RoPE (cos, sin) pairs of rope dims 4n .. 4n + 3 (split 1 of half 1 merges those dims).
+struct FusedPre {
+    float sink;
+    float fr[4];
+};
+
 template <int HALF>
+__device__ __forceinline__ FusedPre fused_pre(const ArgsF& f, int n, int t, int sp) {
+    FusedPre p;
+    p.sink = f.has_sink ? f.sink[min(n, f.a.h_q - 1)] : 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) p.fr[j] = 0.f;
+    if (HALF == 1 && sp == 1 && f.inv_rope) {
+        const int64_t pos = f.pos_i64 ? ((const int64_t*)f.pos)[t] : (int64_t)((const int32_t*)f.pos)[t];
+        const float* fr = f.freqs + pos * f.fr_pos + (int64_t)(4 * n) * f.fr_d;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) p.fr[j] = fr[j * f.fr_d];
+    }
+    return p;
+}
+
+// Split SP of half HALF merges blocks 8 SP .. 8 SP + 7: its own normalized partial po and the other split's copy of
+// those blocks (other[j * 64 + lane]), weighted by s0 / s1 of heads 4g + i.
+template <int HALF, int SP>
+__device__ __forceinline__ void fused_merge(const ArgsF& f, const FusedPre& pre, const f32x4 (&po)[16],
+                                            const f32x4* other, const float (&s0)[4], const float (&s1)[4],
+                                            int lane, int n, int g, int t) {
+    const Args& a = f.a;
+    constexpr int B0 = 8 * SP;
+    f32x4 x[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) x[j] = other[j * 64 + lane];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int h = 4 * g + i;
+        float c[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            c[j] = SP == 0 ? s0[i] * po[B0 + j][i] + s1[i] * x[j][i] : s0[i] * x[j][i] + s1[i] * po[B0 + j][i];
+        if (HALF == 1 && SP == 1 && f.inv_rope) {
+            float r[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) r[j] = __uint_as_float(rne_bf16_bits(c[4 + j]) << 16);
+            c[4] = r[0] * pre.fr[0] + r[1] * pre.fr[1];
+            c[5] = r[1] * pre.fr[0] - r[0] * pre.fr[1];
+            c[6] = r[2] * pre.fr[2] + r[3] * pre.fr[3];
+            c[7] = r[3] * pre.fr[2] - r[2] * pre.fr[3];
+        }
+        if (h < a.h_q) {
+            uint16_t* row = f.out + (size_t)t * f.o_t + (size_t)h * f.o_h;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int cc = 2 * SP + k;
+                const int dim = HALF == 0 ? 64 * cc + 4 * n : (cc < 3 ? 64 * (cc + 4) + 4 * n : 448 + 4 * n);
+                *(u32x2*)(row + dim) = u32x2{rne_bf16_bits(c[4 * k]) | (rne_bf16_bits(c[4 * k + 1]) << 16),
+                                             rne_bf16_bits(c[4 * k + 2]) | (rne_bf16_bits(c[4 * k + 3]) << 16)};
+            }
+        }
+    }
+}
+
+// Called by all four waves after the tile loop; s_q and the epilogue part of s_x (see the fused kernel) are free by
+// then. Each half exchanges through its own 16 KB, xbuf = f32x4 [split][8][64] with split s publishing the blocks the
+// other split merges. lbuf (both splits' lse by head) lies in half 1's region, so it is read before that is written.
+template <int HALF>
+__device__ __forceinline__ void fused_epilogue(const ArgsF& f, const FusedPre& pre, const f32x4 (&o)[16],
+                                               float m_run, float l_tot, int lane, int wave, int n, int g, int t,
+                                               f32x4* xbuf, float* lbuf) {
+    const Args& a = f.a;
+    constexpr float LOG2E = 1.4426950408889634f, INF_T = 1e30f;
+    const int sp = wave >> 1;
+    if (HALF == 0 && g == 0) lbuf[sp * 16 + n] = l_tot > 0.f ? (m_run + log2f(l_tot)) * 0.6931471805599453f : INFINITY;
+    f32x4 po[16];
+    {
+        float inv[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float lh = __shfl(l_tot, 4 * g + i);
+            inv[i] = lh > 0.f ? 1.f / lh : 0.f;
+        }
+#pragma unroll
+        for (int blk = 0; blk < 16; ++blk)
+            po[blk] = f32x4{o[blk][0] * inv[0], o[blk][1] * inv[1], o[blk][2] * inv[2], o[blk][3] * inv[3]};
+    }
+    __syncthreads();
+    float w0, w1;  // merge weights of head n
+    {
+        const float l0 = lbuf[n], l1 = lbuf[16 + n];
+        const bool v0 = fabsf(l0) < INF_T, v1 = fabsf(l1) < INF_T;
+        const float mx = fmaxf(v0 ? l0 : -INFINITY, v1 ? l1 : -INFINITY);
+        const float e0 = v0 ? exp2f((l0 - mx) * LOG2E) : 0.f;
+        const float e1 = v1 ? exp2f((l1 - mx) * LOG2E) : 0.f;
+        const float sum = e0 + e1;
+        const bool none = sum == 0.f;
+        const float sum_safe = none ? 1.f : sum;
+        const float clse = none ? INFINITY : mx + log2f(sum_safe) / LOG2E;
+        float sink_scale = 1.f;
+        if (f.has_sink) {
+            const bool lonely = clse > INF_T;
+            const float diff = fminf(fmaxf(pre.sink - (lonely ? 0.f : clse), -100.f), 100.f);
+            const float ed = lonely ? 0.f : exp2f(diff * LOG2E);
+            sink_scale = lonely ? 1.f : 1.f / (1.f + ed);
+        }
+        w0 = none ? 0.f : (e0 / sum_safe) * sink_scale;
+        w1 = none ? 0.f : (e1 / sum_safe) * sink_scale;
+        if (HALF == 0 && sp == 0 && g == 0 && n < a.h_q) f.lse[(size_t)t * f.lse_t + (size_t)n * f.lse_h] = clse;
+    }
+    __syncthreads();
+    if (sp == 0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) xbuf[j * 64 + lane] = po[8 + j];
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) xbuf[(8 + j) * 64 + lane] = po[j];
+    }
+    __syncthreads();
+    float s0[4], s1[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        s0[i] = __shfl(w0, 4 * g + i);
+        s1[i] = __shfl(w1, 4 * g + i);
+    }
+    if (sp == 0)
+        fused_merge<HALF, 0>(f, pre, po, xbuf + 8 * 64, s0, s1, lane, n, g, t);
+    else
+        fused_merge<HALF, 1>(f, pre, po, xbuf, s0, s1, lane, n, g, t);
+}
+
+template <int HALF, bool FUSED = false>
 __device__ __forceinline__ void run_split(const Args& a, const QOps& s_q, f32x4 (*s_x)[4][64], int lane, int wave,
                                           int n, int g, int t, int split, int b, int k0, int k1, int n_iter,
-                                          float c_nope, float c_rope) {
+                                          float c_nope, float c_rope, const ArgsF* fa = nullptr,
+                                          float* xbuf = nullptr, float* lbuf = nullptr) {
     const int32_t* idx_main_row = a.idx_main + (size_t)t * a.idx_main_t;
     const int32_t* idx_extra_row = a.idx_extra + (size_t)t * a.idx_extra_t;
     const int len_main = a.len_main[b], len_extra = a.len_extra[b];
+    FusedPre pre;
+    if constexpr (FUSED) pre = fused_pre<HALF>(*fa, n, t, wave >> 1);
 
     f32x4 o[16];
 #pragma unroll
@@ -586,6 +731,11 @@ __device__ __forceinline__ void run_split(const Args& a, const QOps& s_q, f32x4 
 
     float l_tot = l_run + __shfl_xor(l_run, 16);
     l_tot += __shfl_xor(l_tot, 32);
+    if constexpr (FUSED) {
+        fused_epilogue<HALF>(*fa, pre, o, m_run, l_tot, lane, wave, n, g, t,
+                             reinterpret_cast<f32x4*>(xbuf), lbuf);
+        return;
+    }
     float* po = a.po + (size_t)split * a.po_s + (size_t)t * a.po_t;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -671,4 +821,296 @@ sparse_mla_prefill_gfx942(Args a) {
         run_split<0>(a, s_q, s_x, lane, wave, n, g, t, split, b, k0, k1, n_iter, c_nope, c_rope);
     else
         run_split<1>(a, s_q, s_x, lane, wave, n, g, t, split, b, k0, k1, n_iter, c_nope, c_rope);
+}
+
+extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2)))
+sparse_mla_prefill_fused_gfx942(ArgsF f) {
+    const Args& a = f.a;
+    __shared__ QOps s_q;
+    // [0, 2): partial scores by tile parity, wave and lane (tile loop); [2]: s_c, read before the tile loop;
+    // all of it: half 1's exchange in the epilogue (half 0 uses s_q). 32 KB per CTA keeps two CTAs per CU.
+    __shared__ f32x4 s_xe[4][4][64];
+    f32x4 (*s_x)[4][64] = s_xe;
+    float (*s_c)[16] = reinterpret_cast<float (*)[16]>(&s_xe[2][0][0]);
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int half = wave & 1;
+    const int n = lane & 15, g = lane >> 4;
+    const int t = blockIdx.x / a.cta_splits;
+    const int split = (blockIdx.x - t * a.cta_splits) * 2 + (wave >> 1);
+    const int b = t / a.s_q;
+    const int total = a.topk_main + a.topk_extra;
+    const int k0 = split * a.per_split;
+    const int k1 = min(k0 + a.per_split, total);
+    const int n_iter = a.per_split / 16;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    if (wave == 0) {
+        const bool head_ok = n < a.h_q;
+        const uint16_t* qh = a.q + (size_t)t * a.q_t + (size_t)min(n, a.h_q - 1) * a.q_h;
+        u32x4 qraw[16];
+#pragma unroll
+        for (int c = 0; c < 7; ++c) {
+            qraw[2 * c] = head_ok ? *(const u32x4*)(qh + 64 * c + 16 * g) : u32x4{0, 0, 0, 0};
+            qraw[2 * c + 1] = head_ok ? *(const u32x4*)(qh + 64 * c + 16 * g + 8) : u32x4{0, 0, 0, 0};
+        }
+        qraw[14] = head_ok ? *(const u32x4*)(qh + 448 + 16 * g) : u32x4{0, 0, 0, 0};
+        qraw[15] = head_ok ? *(const u32x4*)(qh + 448 + 16 * g + 8) : u32x4{0, 0, 0, 0};
+        u16x2 mx = {0, 0};
+#pragma unroll
+        for (int i = 0; i < 14; ++i)
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+                mx = __builtin_elementwise_max(mx, __builtin_bit_cast(u16x2, (uint32_t)(qraw[i][w] & 0x7fff7fffu)));
+        uint32_t amax = max((uint32_t)mx[0], (uint32_t)mx[1]);
+        amax = max(amax, (uint32_t)__shfl_xor((int)amax, 16));
+        amax = max(amax, (uint32_t)__shfl_xor((int)amax, 32));
+        const int ef = (int)(amax >> 7);
+        const float qs = __uint_as_float((uint32_t)min(max(260 - ef, 1), 254) << 23);
+        const float qinv = __uint_as_float((uint32_t)min(max(ef - 6, 1), 254) << 23);
+#pragma unroll
+        for (int c = 0; c < 7; ++c) {
+            uint64_t hi0, lo0, hi1, lo1;
+            q_split(qraw[2 * c], qs, hi0, lo0);
+            q_split(qraw[2 * c + 1], qs, hi1, lo1);
+            s_q.v[2 * c][lane] = u32x4{(uint32_t)hi0, (uint32_t)(hi0 >> 32), (uint32_t)hi1, (uint32_t)(hi1 >> 32)};
+            s_q.v[2 * c + 1][lane] = u32x4{(uint32_t)lo0, (uint32_t)(lo0 >> 32), (uint32_t)lo1, (uint32_t)(lo1 >> 32)};
+        }
+        s_q.v[14][lane] = qraw[14];
+        s_q.v[15][lane] = qraw[15];
+        if (g == 0) {
+            s_c[0][n] = a.sm_scale * LOG2E * (ef > 0 ? qinv : 0.f);
+            s_c[1][n] = a.sm_scale * LOG2E;
+        }
+    }
+    __syncthreads();
+    const float c_nope = s_c[0][n], c_rope = s_c[1][n];
+
+    if (half == 0)
+        run_split<0, true>(a, s_q, s_x, lane, wave, n, g, t, split, b, k0, k1, n_iter, c_nope, c_rope, &f, reinterpret_cast<float*>(&s_q), &s_c[0][0]);
+    else
+        run_split<1, true>(a, s_q, s_x, lane, wave, n, g, t, split, b, k0, k1, n_iter, c_nope, c_rope, &f, reinterpret_cast<float*>(&s_xe[0][0][0]), &s_c[0][0]);
+}
+
+// [cp2hg] head-group copies (SGLANG_GFX942_HIP_SPARSE_HG_ONE_LAUNCH)
+extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2)))
+sparse_mla_decode_hg_gfx942(Args a_in) {
+    // [cp2hg] a block index past T * cta_splits takes the next h_q heads
+    const int hg = blockIdx.x / (a_in.T * a_in.cta_splits);
+    Args a = a_in;
+    a.q += (size_t)hg * a.h_q * a.q_h;
+    a.po += (size_t)hg * a.h_q * a.po_h;
+    a.plse += (size_t)hg * a.h_q * a.plse_h;
+    const int bid = blockIdx.x - hg * a.T * a.cta_splits;
+    __shared__ QOps s_q;
+    __shared__ float s_c[2][16];  // per head: nope and rope multipliers of the raw MFMA sums (log2 units)
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int half = wave & 1;
+    const int n = lane & 15, g = lane >> 4;
+    const int t = bid / a.cta_splits;
+    const int split = (bid - t * a.cta_splits) * 2 + (wave >> 1);
+    const int b = t / a.s_q;
+    const int total = a.topk_main + a.topk_extra;
+    const int k0 = split * a.per_split;
+    const int k1 = min(k0 + a.per_split, total);
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    if (wave == 0) {
+        // column n is head n; lane group g holds dims 64c + 16g .. +16 of each chunk (fp8 step j: + 8j .. +8) and
+        // rope dims 16g .. +16 (bf16 step s: 16g + 4s .. +4)
+        const bool head_ok = n < a.h_q;
+        const uint16_t* qh = a.q + (size_t)t * a.q_t + (size_t)min(n, a.h_q - 1) * a.q_h;
+        u32x4 qraw[16];
+#pragma unroll
+        for (int c = 0; c < 7; ++c) {
+            qraw[2 * c] = head_ok ? *(const u32x4*)(qh + 64 * c + 16 * g) : u32x4{0, 0, 0, 0};
+            qraw[2 * c + 1] = head_ok ? *(const u32x4*)(qh + 64 * c + 16 * g + 8) : u32x4{0, 0, 0, 0};
+        }
+        qraw[14] = head_ok ? *(const u32x4*)(qh + 448 + 16 * g) : u32x4{0, 0, 0, 0};
+        qraw[15] = head_ok ? *(const u32x4*)(qh + 448 + 16 * g + 8) : u32x4{0, 0, 0, 0};
+        u16x2 mx = {0, 0};
+#pragma unroll
+        for (int i = 0; i < 14; ++i)
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+                mx = __builtin_elementwise_max(mx, __builtin_bit_cast(u16x2, (uint32_t)(qraw[i][w] & 0x7fff7fffu)));
+        uint32_t amax = max((uint32_t)mx[0], (uint32_t)mx[1]);
+        amax = max(amax, (uint32_t)__shfl_xor((int)amax, 16));
+        amax = max(amax, (uint32_t)__shfl_xor((int)amax, 32));
+        // |q| * 2^(6 - E) < 128 for the head's largest |q| = m * 2^E: below the e4m3fnuz maximum 240
+        const int ef = (int)(amax >> 7);
+        const float qs = __uint_as_float((uint32_t)min(max(260 - ef, 1), 254) << 23);   // 2^(133 - ef)
+        const float qinv = __uint_as_float((uint32_t)min(max(ef - 6, 1), 254) << 23);   // 2^(ef - 133)
+#pragma unroll
+        for (int c = 0; c < 7; ++c) {
+            uint64_t hi0, lo0, hi1, lo1;
+            q_split(qraw[2 * c], qs, hi0, lo0);
+            q_split(qraw[2 * c + 1], qs, hi1, lo1);
+            s_q.v[2 * c][lane] = u32x4{(uint32_t)hi0, (uint32_t)(hi0 >> 32), (uint32_t)hi1, (uint32_t)(hi1 >> 32)};
+            s_q.v[2 * c + 1][lane] = u32x4{(uint32_t)lo0, (uint32_t)(lo0 >> 32), (uint32_t)lo1, (uint32_t)(lo1 >> 32)};
+        }
+        s_q.v[14][lane] = qraw[14];
+        s_q.v[15][lane] = qraw[15];
+        if (g == 0) {
+            s_c[0][n] = a.sm_scale * LOG2E * (ef > 0 ? qinv : 0.f);
+            s_c[1][n] = a.sm_scale * LOG2E;
+        }
+    }
+    __syncthreads();
+    const float c_nope = s_c[0][n], c_rope = s_c[1][n];
+
+    if (half == 0)
+        run<0>(a, s_q, lane, n, g, t, split, b, k0, k1, c_nope, c_rope);
+    else
+        run<1>(a, s_q, lane, n, g, t, split, b, k0, k1, c_nope, c_rope);
+}
+
+extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2)))
+sparse_mla_prefill_hg_gfx942(Args a_in) {
+    // [cp2hg] a block index past T * cta_splits takes the next h_q heads
+    const int hg = blockIdx.x / (a_in.T * a_in.cta_splits);
+    Args a = a_in;
+    a.q += (size_t)hg * a.h_q * a.q_h;
+    a.po += (size_t)hg * a.h_q * a.po_h;
+    a.plse += (size_t)hg * a.h_q * a.plse_h;
+    const int bid = blockIdx.x - hg * a.T * a.cta_splits;
+    __shared__ QOps s_q;
+    __shared__ float s_c[2][16];
+    __shared__ f32x4 s_x[2][4][64];  // partial scores, by tile parity, wave and lane
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int half = wave & 1;
+    const int n = lane & 15, g = lane >> 4;
+    const int t = bid / a.cta_splits;
+    const int split = (bid - t * a.cta_splits) * 2 + (wave >> 1);
+    const int b = t / a.s_q;
+    const int total = a.topk_main + a.topk_extra;
+    const int k0 = split * a.per_split;
+    const int k1 = min(k0 + a.per_split, total);
+    const int n_iter = a.per_split / 16;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    if (wave == 0) {
+        const bool head_ok = n < a.h_q;
+        const uint16_t* qh = a.q + (size_t)t * a.q_t + (size_t)min(n, a.h_q - 1) * a.q_h;
+        u32x4 qraw[16];
+#pragma unroll
+        for (int c = 0; c < 7; ++c) {
+            qraw[2 * c] = head_ok ? *(const u32x4*)(qh + 64 * c + 16 * g) : u32x4{0, 0, 0, 0};
+            qraw[2 * c + 1] = head_ok ? *(const u32x4*)(qh + 64 * c + 16 * g + 8) : u32x4{0, 0, 0, 0};
+        }
+        qraw[14] = head_ok ? *(const u32x4*)(qh + 448 + 16 * g) : u32x4{0, 0, 0, 0};
+        qraw[15] = head_ok ? *(const u32x4*)(qh + 448 + 16 * g + 8) : u32x4{0, 0, 0, 0};
+        u16x2 mx = {0, 0};
+#pragma unroll
+        for (int i = 0; i < 14; ++i)
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+                mx = __builtin_elementwise_max(mx, __builtin_bit_cast(u16x2, (uint32_t)(qraw[i][w] & 0x7fff7fffu)));
+        uint32_t amax = max((uint32_t)mx[0], (uint32_t)mx[1]);
+        amax = max(amax, (uint32_t)__shfl_xor((int)amax, 16));
+        amax = max(amax, (uint32_t)__shfl_xor((int)amax, 32));
+        const int ef = (int)(amax >> 7);
+        const float qs = __uint_as_float((uint32_t)min(max(260 - ef, 1), 254) << 23);
+        const float qinv = __uint_as_float((uint32_t)min(max(ef - 6, 1), 254) << 23);
+#pragma unroll
+        for (int c = 0; c < 7; ++c) {
+            uint64_t hi0, lo0, hi1, lo1;
+            q_split(qraw[2 * c], qs, hi0, lo0);
+            q_split(qraw[2 * c + 1], qs, hi1, lo1);
+            s_q.v[2 * c][lane] = u32x4{(uint32_t)hi0, (uint32_t)(hi0 >> 32), (uint32_t)hi1, (uint32_t)(hi1 >> 32)};
+            s_q.v[2 * c + 1][lane] = u32x4{(uint32_t)lo0, (uint32_t)(lo0 >> 32), (uint32_t)lo1, (uint32_t)(lo1 >> 32)};
+        }
+        s_q.v[14][lane] = qraw[14];
+        s_q.v[15][lane] = qraw[15];
+        if (g == 0) {
+            s_c[0][n] = a.sm_scale * LOG2E * (ef > 0 ? qinv : 0.f);
+            s_c[1][n] = a.sm_scale * LOG2E;
+        }
+    }
+    __syncthreads();
+    const float c_nope = s_c[0][n], c_rope = s_c[1][n];
+
+    if (half == 0)
+        run_split<0>(a, s_q, s_x, lane, wave, n, g, t, split, b, k0, k1, n_iter, c_nope, c_rope);
+    else
+        run_split<1>(a, s_q, s_x, lane, wave, n, g, t, split, b, k0, k1, n_iter, c_nope, c_rope);
+}
+
+extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2)))
+sparse_mla_prefill_fused_hg_gfx942(ArgsF f_in) {
+    // [cp2hg] a block index past T * cta_splits takes the next h_q heads
+    const int hg = blockIdx.x / (f_in.a.T * f_in.a.cta_splits);
+    ArgsF f = f_in;
+    f.a.q += (size_t)hg * f.a.h_q * f.a.q_h;
+    f.out += (size_t)hg * f.a.h_q * f.o_h;
+    f.lse += (size_t)hg * f.a.h_q * f.lse_h;
+    if (f.has_sink) f.sink += hg * f.a.h_q;
+    const Args& a = f.a;
+    const int bid = blockIdx.x - hg * a.T * a.cta_splits;
+    __shared__ QOps s_q;
+    // [0, 2): partial scores by tile parity, wave and lane (tile loop); [2]: s_c, read before the tile loop;
+    // all of it: half 1's exchange in the epilogue (half 0 uses s_q). 32 KB per CTA keeps two CTAs per CU.
+    __shared__ f32x4 s_xe[4][4][64];
+    f32x4 (*s_x)[4][64] = s_xe;
+    float (*s_c)[16] = reinterpret_cast<float (*)[16]>(&s_xe[2][0][0]);
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int half = wave & 1;
+    const int n = lane & 15, g = lane >> 4;
+    const int t = bid / a.cta_splits;
+    const int split = (bid - t * a.cta_splits) * 2 + (wave >> 1);
+    const int b = t / a.s_q;
+    const int total = a.topk_main + a.topk_extra;
+    const int k0 = split * a.per_split;
+    const int k1 = min(k0 + a.per_split, total);
+    const int n_iter = a.per_split / 16;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    if (wave == 0) {
+        const bool head_ok = n < a.h_q;
+        const uint16_t* qh = a.q + (size_t)t * a.q_t + (size_t)min(n, a.h_q - 1) * a.q_h;
+        u32x4 qraw[16];
+#pragma unroll
+        for (int c = 0; c < 7; ++c) {
+            qraw[2 * c] = head_ok ? *(const u32x4*)(qh + 64 * c + 16 * g) : u32x4{0, 0, 0, 0};
+            qraw[2 * c + 1] = head_ok ? *(const u32x4*)(qh + 64 * c + 16 * g + 8) : u32x4{0, 0, 0, 0};
+        }
+        qraw[14] = head_ok ? *(const u32x4*)(qh + 448 + 16 * g) : u32x4{0, 0, 0, 0};
+        qraw[15] = head_ok ? *(const u32x4*)(qh + 448 + 16 * g + 8) : u32x4{0, 0, 0, 0};
+        u16x2 mx = {0, 0};
+#pragma unroll
+        for (int i = 0; i < 14; ++i)
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+                mx = __builtin_elementwise_max(mx, __builtin_bit_cast(u16x2, (uint32_t)(qraw[i][w] & 0x7fff7fffu)));
+        uint32_t amax = max((uint32_t)mx[0], (uint32_t)mx[1]);
+        amax = max(amax, (uint32_t)__shfl_xor((int)amax, 16));
+        amax = max(amax, (uint32_t)__shfl_xor((int)amax, 32));
+        const int ef = (int)(amax >> 7);
+        const float qs = __uint_as_float((uint32_t)min(max(260 - ef, 1), 254) << 23);
+        const float qinv = __uint_as_float((uint32_t)min(max(ef - 6, 1), 254) << 23);
+#pragma unroll
+        for (int c = 0; c < 7; ++c) {
+            uint64_t hi0, lo0, hi1, lo1;
+            q_split(qraw[2 * c], qs, hi0, lo0);
+            q_split(qraw[2 * c + 1], qs, hi1, lo1);
+            s_q.v[2 * c][lane] = u32x4{(uint32_t)hi0, (uint32_t)(hi0 >> 32), (uint32_t)hi1, (uint32_t)(hi1 >> 32)};
+            s_q.v[2 * c + 1][lane] = u32x4{(uint32_t)lo0, (uint32_t)(lo0 >> 32), (uint32_t)lo1, (uint32_t)(lo1 >> 32)};
+        }
+        s_q.v[14][lane] = qraw[14];
+        s_q.v[15][lane] = qraw[15];
+        if (g == 0) {
+            s_c[0][n] = a.sm_scale * LOG2E * (ef > 0 ? qinv : 0.f);
+            s_c[1][n] = a.sm_scale * LOG2E;
+        }
+    }
+    __syncthreads();
+    const float c_nope = s_c[0][n], c_rope = s_c[1][n];
+
+    if (half == 0)
+        run_split<0, true>(a, s_q, s_x, lane, wave, n, g, t, split, b, k0, k1, n_iter, c_nope, c_rope, &f, reinterpret_cast<float*>(&s_q), &s_c[0][0]);
+    else
+        run_split<1, true>(a, s_q, s_x, lane, wave, n, g, t, split, b, k0, k1, n_iter, c_nope, c_rope, &f, reinterpret_cast<float*>(&s_xe[0][0][0]), &s_c[0][0]);
 }

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Tuple, Union
 
@@ -76,6 +77,39 @@ _is_hip = is_hip()
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+# [cp2] SGLANG_DSV41_HIP_PREFILL_CP_LAST_ROWS=1: a CP extend without logprobs hands the logits
+# only each request's last row instead of all-gathering every row.
+_CP_LAST_ROWS = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in (
+    "1",
+    "true",
+) and os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_LAST_ROWS", "0").lower() in ("1", "true")
+# [cp2] SGLANG_DSV41_HIP_PREFILL_CP_EARLY_EMBED=1: the CP extend embeds (with its TP all-reduce)
+# before the host builds the attention metadata, so the collective runs while the host works.
+_CP_EARLY_EMBED = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in (
+    "1",
+    "true",
+) and os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_EARLY_EMBED", "0").lower() in ("1", "true")
+
+
+def _cp_gather_last_rows(local: torch.Tensor, forward_batch) -> torch.Tensor:
+    """[T, H] rows in token order in which only each request's last row is set: interleave puts
+    global row g at local row g // cp of rank g % cp, that rank contributes it and a [bs, H]
+    all-reduce over the CP group gives every rank all of them. Device-side indices, no syncs."""
+    parallel = get_parallel()
+    cp, rank = parallel.attn_cp_size, parallel.attn_cp_rank
+    total = int(forward_batch.attn_cp_metadata.total_seq_lens)
+    last = torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), 0) - 1
+    owned = (last % cp) == rank
+    rows = torch.where(owned, last // cp, torch.zeros_like(last))
+    mine = torch.where(
+        owned.unsqueeze(1), local.index_select(0, rows), local.new_zeros(())
+    )
+    mine = parallel.attn_cp_group.all_reduce(mine)
+    out = local.new_empty((total, local.shape[1]))
+    out.index_copy_(0, last, mine)
+    return out
 
 
 class EagerRunner(BaseRunner):
@@ -286,6 +320,16 @@ class EagerRunner(BaseRunner):
         cp_active = is_cp_active(forward_batch)
         if cp_active:
             prepare_cp_forward(forward_batch)
+            if (
+                _CP_EARLY_EMBED
+                and kwargs.get("input_embeds") is None
+                and not get_parallel().enable_cp_tp_group_sharing
+                and getattr(model_runner.model, "prepare_cp_inputs", None) is None
+            ):
+                # [cp2] _execute_extend_cp takes these; the TP all-reduce overlaps the metadata below
+                kwargs["input_embeds"] = model_runner.model.get_input_embeddings()(
+                    forward_batch.input_ids
+                )
 
         # Target verify can arrive with ``forward_metadata_ready`` set by an
         # upstream/speculative planning step.  That mark does not initialize
@@ -413,7 +457,25 @@ class EagerRunner(BaseRunner):
             )
 
         stream = torch.cuda.current_stream()
-        hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
+        capture = getattr(forward_batch, "capture_hidden_mode", None)
+        if (
+            isinstance(hidden_states, tuple)
+            and len(hidden_states) == 2
+            and aux_hidden_states is None
+            and not (capture is not None and capture.need_capture())
+            and os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in ("1", "true")
+        ):
+            # [cpport] DSV4's pre-norm mHC rows are read only to capture hidden states.
+            if _CP_LAST_ROWS and not forward_batch.return_logprob:
+                # [cp2] without logprobs the logits read only each request's last row
+                hidden_states = (_cp_gather_last_rows(hidden_states[0], forward_batch), None)
+            else:
+                hidden_states = (
+                    cp_gather_after_forward(hidden_states[0], forward_batch, stream),
+                    None,
+                )
+        else:
+            hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
         # DSpark aux tensors ride the same CP token split; gather them the same way.
         if aux_hidden_states is not None:
             if isinstance(aux_hidden_states, torch.Tensor):
@@ -466,3 +528,7 @@ class EagerRunner(BaseRunner):
                 forward_batch,
                 **kwargs,
             )
+
+# [hostprof] SGLANG_GFX942_HOSTPROF=1: host timeline of extend batches (sglang/srt/gfx942_hostprof.py)
+if __import__("os").environ.get("SGLANG_GFX942_HOSTPROF", "0") == "1":
+    import sglang.srt.gfx942_hostprof  # noqa: E402,F401

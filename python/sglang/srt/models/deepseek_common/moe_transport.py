@@ -1,5 +1,6 @@
 """MoE operand transport and completion, preserving source residual rows."""
 
+import os
 from contextlib import contextmanager, nullcontext
 
 import torch
@@ -33,6 +34,13 @@ from sglang.srt.utils import get_bool_env_var, is_hip
 
 _is_hip = is_hip()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
+# [cpport] V4.1 prefill CP on gfx942: reduce-scatter the rank-contiguous MoE output
+_DSV41_HIP_CP_RS = get_bool_env_var("SGLANG_DSV41_HIP_PREFILL_CP") and get_bool_env_var(
+    "SGLANG_DSV41_HIP_PREFILL_CP_RS"
+)
+_DSV41_HIP_CP_RS_MIN_BYTES = int(
+    os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_RS_MIN_BYTES", str(4 << 20))
+)
 
 
 def shared_expert_runs_locally(moe):
@@ -228,10 +236,25 @@ class MoeRowTransport(ComputeTransport):
         if _use_cp and get_moe_a2a_backend().is_none():
             if self.cp_return_contiguous:
                 parallel = get_parallel()
-                hidden_states = parallel.tp_group.all_reduce(hidden_states)
-                hidden_states = hidden_states.tensor_split(parallel.attn_cp_size)[
-                    parallel.attn_cp_rank
-                ].contiguous()
+                tp_group = parallel.tp_group
+                if (
+                    _DSV41_HIP_CP_RS
+                    and tp_group.world_size == parallel.attn_cp_size
+                    and tp_group.rank_in_group == parallel.attn_cp_rank
+                    and hidden_states.shape[0] % parallel.attn_cp_size == 0
+                    and hidden_states.nbytes >= _DSV41_HIP_CP_RS_MIN_BYTES
+                ):
+                    # The blocks tensor_split keeps are the reduce-scatter's outputs.
+                    out = hidden_states.new_empty(
+                        (hidden_states.shape[0] // parallel.attn_cp_size, *hidden_states.shape[1:])
+                    )
+                    tp_group.reduce_scatter_tensor(out, hidden_states.contiguous())
+                    hidden_states = out
+                else:
+                    hidden_states = tp_group.all_reduce(hidden_states)
+                    hidden_states = hidden_states.tensor_split(parallel.attn_cp_size)[
+                        parallel.attn_cp_rank
+                    ].contiguous()
             else:
                 hidden_states = attn_cp_interleave_reduce_scatter(hidden_states)
         elif _use_tp_moe_gather:

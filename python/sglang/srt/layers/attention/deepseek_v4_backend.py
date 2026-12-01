@@ -157,6 +157,9 @@ _is_cuda = is_cuda()
 _is_xpu = is_xpu()
 
 logger = logging.getLogger(__name__)
+# [cpfc] SGLANG_DSV41_HIP_PREFILL_CP_FUSED_COMPRESS=1: the CP compressor projects local rows and runs the fused
+# kernels (sglang/srt/layers/attention/gfx942_cp_fcomp.py)
+_GFX942_CP_FCOMP = __import__("os").environ.get("SGLANG_DSV41_HIP_PREFILL_CP_FUSED_COMPRESS", "0") == "1"
 
 SWA_WINDOW = 128
 DEFAULT_INDEX_TOPK = 512
@@ -3528,6 +3531,12 @@ class DeepseekV4AttnBackend(
             req_global = token_req_indices(forward_batch, num_tokens=total)
             pos_global = forward_batch.positions[:total].to(torch.int64)
         num_local = sum(q_lens_cpu)
+        if run_compressor and layer.compressor is not None and _GFX942_CP_FCOMP:  # [cpfc]
+            from sglang.srt.layers.attention.gfx942_cp_fcomp import compress as _cpfc_compress
+
+            run_compressor = not _cpfc_compress(
+                self, layer, x, req_global, pos_global, total, forward_batch
+            )
         if run_compressor and layer.compressor is not None:
             x_global = cp_materialize_global_token_order(
                 x.contiguous(), forward_batch, torch.cuda.current_stream()

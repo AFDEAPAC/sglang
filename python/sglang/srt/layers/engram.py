@@ -43,6 +43,13 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
 )
 from sglang.srt.distributed.parallel_state import inplace_all_reduce
 from sglang.srt.environ import envs
+
+# [s12rs] prefill CP: one reduce-scatter of the owner-only engram rows instead of an all-reduce of every rank's rows
+import os as _s12_os
+
+_S12_ENGRAM_CP_RS = _s12_os.environ.get("SGLANG_GFX942_ENGRAM_CP_RS", "0") == "1"
+_S12_ENGRAM_CP_RS_CHECK = int(_s12_os.environ.get("SGLANG_GFX942_ENGRAM_CP_RS_CHECK", "0"))
+_s12_rs_checked = 0
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
     dp_gather_replicate,
@@ -1136,6 +1143,13 @@ class EngramEmbedding(nn.Module):
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
             start = parallel.attn_cp_rank * local_rows
+            if (
+                _S12_ENGRAM_CP_RS
+                and local_rows > 0
+                and parallel.attn_cp_size == self.tp_size
+                and list(parallel.attn_cp_group.ranks) == list(parallel.tp_group.ranks)
+            ):
+                return self._s12_cp_rs_lookup(all_indices, local_rows, start)
             return self._lookup(all_indices)[start : start + local_rows]
         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
             return self._dp_sharded_lookup(indices, forward_batch)
@@ -1188,6 +1202,21 @@ class EngramEmbedding(nn.Module):
             )
             return values
         return tensor_model_parallel_all_reduce(values)
+
+    def _s12_cp_rs_lookup(self, all_indices: torch.Tensor, local_rows: int, start: int) -> torch.Tensor:
+        """[s12rs] This rank's rows of the owner-only lookup of every CP rank's hash ids by one reduce-scatter
+        over the CP group (= the TP group); the integer sum keeps the BF16 bits since one shard owns each row."""
+        global _s12_rs_checked
+        values = self._owned_rows(all_indices)
+        out = values.new_empty((local_rows, *values.shape[1:]))
+        get_parallel().attn_cp_group.reduce_scatter_tensor(out.view(torch.int32), values.view(torch.int32))
+        if _S12_ENGRAM_CP_RS_CHECK and _s12_rs_checked < _S12_ENGRAM_CP_RS_CHECK:
+            _s12_rs_checked += 1
+            ref = self._lookup(all_indices)[start : start + local_rows]
+            same = (ref.view(torch.int16) == out.view(torch.int16)).float().mean().item()
+            logger.warning("[s12rs check %d] rows %d x %s bitexact=%.6f", _s12_rs_checked, local_rows,
+                           tuple(out.shape[1:]), same)
+        return out
 
     def new_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """An uninitialized output for the rows of ``indices``."""
@@ -1384,6 +1413,22 @@ class Engram(nn.Module):
     ) -> torch.Tensor:
         """The rows the scheduler staged for this batch, else the table lookup."""
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
+        if staged is not None and cp_all_tokens:
+            import os
+
+            if os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in ("1", "true"):
+                # [cpport] staged rows follow the batch's global token order; prefill CP
+                # keeps this rank's interleaved rows (its padding rows are never read)
+                parallel = get_parallel()
+                total = int(forward_batch.attn_cp_metadata.total_seq_lens)
+                full = self.embed.dequant_staged(
+                    *staged[self.layer_hash_index], (total, *hash_ids.shape[1:])
+                )
+                rows = full[parallel.attn_cp_rank :: parallel.attn_cp_size]
+                pad = hash_ids.shape[0] - rows.shape[0]
+                if pad > 0:
+                    rows = torch.cat([rows, rows.new_zeros((pad, *rows.shape[1:]))])
+                return rows
         if staged is not None:
             return self.embed.dequant_staged(
                 *staged[self.layer_hash_index], hash_ids.shape

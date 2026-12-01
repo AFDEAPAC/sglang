@@ -36,6 +36,13 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.runtime_context import get_parallel
+
+# [cp4] SGLANG_GFX942_EMBED_EXACT=ar|rep: the input embedding's TP sum without quick-reduce quantization
+import os as _cp4_os
+
+_cp4_embed = None
+if _cp4_os.environ.get("SGLANG_GFX942_EMBED_EXACT", "0").lower() in ("1", "true", "ar", "rep"):
+    from sglang.srt.layers import gfx942_embed_exact as _cp4_embed
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_compiler_backend,
@@ -518,6 +525,11 @@ class VocabParallelEmbedding(torch.nn.Module):
         maybe_detect_oob(
             input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
         )
+        if _cp4_embed is not None:
+            # [cp4] exact TP sum of the embedding rows (None: the stock path below)
+            out = _cp4_embed.forward(self, input_)
+            if out is not None:
+                return out
         output_parallel = self._embed_local_shard(input_)
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.

@@ -250,6 +250,17 @@ else:
     _hip_act = None
     _hip_moe = None
 
+# gfx942 opt-in: the shared expert's down_proj (K 288 / 576 at TP8 / TP4) on the K-padded CK
+# bpreshuffle GEMM at prefill rows
+_gfx942_kpad = None
+if _is_hip:
+    from sglang.srt.utils import get_bool_env_var as _get_bool_env_var
+
+    if _get_bool_env_var("SGLANG_GFX942_SHARED_DOWN_KPAD"):
+        from sglang.kernels.ops.quantization import (
+            gfx942_shared_down_kpad as _gfx942_kpad,
+        )
+
 if _is_cuda:
     from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 elif _is_npu:
@@ -484,6 +495,10 @@ class DeepseekV2MLP(nn.Module):
                 and _gfx942_fuse.silu_and_mul_clamp_quant_supported(gate_up)
                 and _gfx942_fuse.rowwise_fp8_linear_takes_prequant(self.down_proj)
             ):
+                if _gfx942_kpad is not None and _gfx942_kpad.applies(
+                    self.down_proj, gate_up
+                ):
+                    return _gfx942_kpad.down(self, gate_up)
                 # down_proj's per-token fp8 quant folded into the activation launch
                 x = _gfx942_fuse.silu_and_mul_clamp_per_token_quant_fp8(
                     gate_up, float(self.swiglu_limit)
@@ -1354,7 +1369,11 @@ class DeepseekV2MoE(nn.Module):
                     pre_quant_input=pre_quant_input,
                 )
             # router_logits: (num_tokens, n_experts)
-            if _is_hip:
+            # [cp3] rows a CP extend routed on their own rank arrive with their top-k
+            _cp3_topk = getattr(hidden_states, "_cp3_topk", None)
+            if _cp3_topk is not None:
+                router_logits, router_logits_partials = None, None
+            elif _is_hip:
                 router_logits, router_logits_partials = _hip_moe.forward_gate(
                     self,
                     hidden_states,
@@ -1371,7 +1390,9 @@ class DeepseekV2MoE(nn.Module):
             )
             if router_logits_partials is not None:
                 topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
+            if _cp3_topk is not None:
+                topk_output = _cp3_topk
+            elif use_vision_topk:
                 topk_output = vision_topk(
                     self,
                     router_logits,

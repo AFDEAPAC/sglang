@@ -185,6 +185,23 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
     bcg_tail_kv_store,
     in_replay_tail_graph,
 )
+
+# [s13tg] SGLANG_GFX942_TAIL_GRAPH: the bounded-replay tail layers from one breakable graph (gfx942_tail_graph.py)
+import os as _s13_os
+
+_s13tg = None
+if _s13_os.environ.get("SGLANG_GFX942_TAIL_GRAPH", "0").lower() in ("1", "true"):
+    from sglang.srt.models import gfx942_tail_graph as _s13tg
+# [s19hg] SGLANG_GFX942_HEAD_GRAPH: the full layers of a single-request CP extend from bucketed breakable graphs
+_s19hg = None
+if _s13_os.environ.get("SGLANG_GFX942_HEAD_GRAPH", "0").lower() in ("1", "true"):
+    from sglang.srt.models import gfx942_head_graph as _s19hg
+# [s15tm] SGLANG_GFX942_TAIL_META_ASYNC: the bounded-replay tail metadata built at the tail switch (gfx942_tail_meta.py)
+import os as _s15_os
+
+_s15tm = None
+if _s15_os.environ.get("SGLANG_GFX942_TAIL_META_ASYNC", "0").lower() in ("1", "true"):
+    from sglang.srt.layers.attention import gfx942_tail_meta as _s15tm
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
@@ -405,6 +422,72 @@ _is_gfx1250_supported = is_gfx1250_supported()
 # prepare of the compress ratio 1/2 layers at decode
 _GFX942_WO_A_TRITON = _is_gfx942_supported and envs.SGLANG_GFX942_WO_A_TRITON.get()
 _GFX942_WO_A_PREFILL_BMM = _is_gfx942_supported and envs.SGLANG_GFX942_WO_A_PREFILL_BMM.get()
+
+# The checkpoint's wo_a is fp8 with 32x32 e8m0 blocks, which no gfx942 GEMM consumes, so it is
+# dequantized to bf16 at load. For prefill, requantize it once per output channel and run each
+# group as a rowwise-scaled fp8 GEMM.
+_GFX942_FP8_WO_A = _is_gfx942_supported and get_bool_env_var("SGLANG_GFX942_FP8_WO_A", "false")
+_GFX942_FP8_WO_A_MIN_TOKENS = int(os.environ.get("SGLANG_GFX942_FP8_WO_A_MIN_TOKENS", "1024"))
+# [cp2] the FP8 wo_a groups as one Triton batched GEMM
+_GFX942_FP8_WO_A_BMM = _GFX942_FP8_WO_A and get_bool_env_var("SGLANG_GFX942_FP8_WO_A_BMM", "false")
+# [cp2] the CP eager runner drops the pre-norm rows unless hidden states are captured
+_CP2_SKIP_PRE_HC = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in ("1", "true") and (
+    os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_LAST_ROWS", "0").lower() in ("1", "true")
+)
+
+
+# [cp3] SGLANG_GFX942_FP8_WO_A_GROUP_SCALE=1: one wo_a activation scale per token and group (gfx942_woa_gs.py)
+_CP3_WO_A_GROUP_SCALE = _GFX942_FP8_WO_A and get_bool_env_var("SGLANG_GFX942_FP8_WO_A_GROUP_SCALE", "false")
+
+
+def _gfx942_fp8_wo_a(attn, o: torch.Tensor, wo_a_weight: torch.Tensor) -> torch.Tensor:
+    import aiter
+
+    groups, rank = attn.n_local_groups, attn.o_lora_rank
+    tokens, dim = o.shape[0], o.shape[2]
+    packs = getattr(attn, "_gfx942_wo_a_fp8_packs", None)
+    if packs is None and _GFX942_FP8_WO_A_BMM:
+        # [cp2] one [groups, rank, dim] weight (+ [groups, rank] scales); the per-group packs are views
+        fmax = torch.finfo(aiter.dtypes.fp8).max
+        w = wo_a_weight.view(groups, rank, -1).float()
+        scale = (w.abs().amax(dim=2, keepdim=True) / fmax).clamp(min=1e-12)
+        wq_all = (w / scale).clamp(-fmax, fmax).to(aiter.dtypes.fp8).contiguous()
+        ws_all = scale.squeeze(2).contiguous()
+        del w
+        packs = [(wq_all[g], ws_all[g].view(1, -1)) for g in range(groups)]
+        attn._gfx942_wo_a_fp8_packs = packs
+        attn._gfx942_wo_a_fp8_stack = (wq_all, ws_all)
+    if packs is None:
+        fmax = torch.finfo(aiter.dtypes.fp8).max
+        packs = []
+        for w in wo_a_weight.view(groups, rank, -1):
+            w = w.float()
+            scale = (w.abs().amax(dim=1, keepdim=True) / fmax).clamp(min=1e-12)
+            wq = (w / scale).clamp(-fmax, fmax).to(aiter.dtypes.fp8).contiguous()
+            packs.append((wq, scale.t().contiguous()))
+        attn._gfx942_wo_a_fp8_packs = packs
+    if _CP3_WO_A_GROUP_SCALE:
+        # [cp3] CP holds all 8 groups: a scale per (token, group) instead of one across them
+        from sglang.srt.layers.quantization import gfx942_woa_gs
+
+        return gfx942_woa_gs.fp8_wo_a_group_scaled(attn, o, packs)
+    # one activation scale per token across both groups, so no per-group copy is needed
+    xq, xs = aiter.per_token_quant_hip(
+        o.reshape(tokens, groups * dim), quant_dtype=aiter.dtypes.fp8
+    )
+    out = torch.empty((tokens, groups, rank), dtype=o.dtype, device=o.device)
+    stack = getattr(attn, "_gfx942_wo_a_fp8_stack", None)
+    if _GFX942_FP8_WO_A_BMM and stack is not None:
+        from sglang.srt.layers.quantization import gfx942_woa_bmm
+
+        if gfx942_woa_bmm.applies(tokens, groups):
+            return gfx942_woa_bmm.woa_fp8_bmm(xq, xs, stack[0], stack[1], out)
+    for g, (wq, ws) in enumerate(packs):
+        torch._scaled_mm(
+            xq[:, g * dim : (g + 1) * dim], wq.t(), scale_a=xs, scale_b=ws,
+            out_dtype=o.dtype, out=out[:, g, :],
+        )
+    return out
 # the split-K small-batch wo_a measured slower than hipBLASLt at T 2-8 on gfx942: verify opts in on its own
 _GFX942_WO_A_TRITON_VERIFY = _is_gfx942_supported and get_bool_env_var(
     "SGLANG_GFX942_WO_A_TRITON_VERIFY", "false"
@@ -740,6 +823,23 @@ def _freqs_cis_to_cos_sin(
     sin = fr[..., 1].to(device=device, dtype=dtype).contiguous()
     _FREQS_CIS_TO_COS_SIN[key] = (cos, sin)
     return cos, sin
+
+
+# [s24rope] SGLANG_GFX942_ROPE_CACHE_SHARE: one HIP cos / sin bf16 table pair per freqs_cis (lru-cached by
+# precompute_freqs_cis, so the layers of one RoPE configuration share it) instead of a pair per attention layer.
+_S24_ROPE_SHARE = os.environ.get("SGLANG_GFX942_ROPE_CACHE_SHARE", "0").lower() in ("1", "true")
+_S24_COS_SIN: dict = {}
+
+
+def _s24_shared_cos_sin(freqs_cis: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    key = (id(freqs_cis), freqs_cis.data_ptr(), freqs_cis.device)
+    entry = _S24_COS_SIN.get(key)
+    if entry is None:
+        cos = freqs_cis.real.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
+        sin = freqs_cis.imag.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
+        # holding freqs_cis keeps its id from being reused by another table
+        entry = _S24_COS_SIN[key] = (freqs_cis, cos, sin)
+    return entry[1], entry[2]
 
 
 def _fp8_wo_a_einsum(
@@ -1462,12 +1562,15 @@ class MQALayer(MqaAttentionBase):
             )
 
         if _is_hip:
-            cos_cache = (
-                self.freqs_cis.real.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
-            )
-            sin_cache = (
-                self.freqs_cis.imag.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
-            )
+            if _S24_ROPE_SHARE:  # [s24rope]
+                cos_cache, sin_cache = _s24_shared_cos_sin(self.freqs_cis)
+            else:
+                cos_cache = (
+                    self.freqs_cis.real.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
+                )
+                sin_cache = (
+                    self.freqs_cis.imag.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
+                )
             self.register_buffer("cos_cache", cos_cache, persistent=False)
             self.register_buffer("sin_cache", sin_cache, persistent=False)
 
@@ -2544,6 +2647,22 @@ class MQALayer(MqaAttentionBase):
                     swa_k=kv,
                     forward_batch=forward_batch,
                 )
+            elif use_cp and _s19hg is not None and _s19hg.in_scope():
+                # [s19hg] the same gather + store as below on the live rows, as an eager break of the head graph
+                if qkv_a is not None:
+                    kv = qkv_a[..., self.q_lora_rank :]
+                else:
+                    kv, _ = self.wkv(x_linear)
+                _s19hg.cp_kv_store(self, kv)
+                kv = None
+            elif use_cp and _s13tg is not None and _s13tg.in_scope():
+                # [s13tg] the same gather + store as below, as an eager break against the live tail metadata
+                if qkv_a is not None:
+                    kv = qkv_a[..., self.q_lora_rank :]
+                else:
+                    kv, _ = self.wkv(x_linear)
+                _s13tg.cp_kv_store(self, kv)
+                kv = None
             elif use_cp:
                 # every rank writes the whole chunk's window KV with the fused fp32 store
                 if qkv_a is not None:
@@ -2593,6 +2712,12 @@ class MQALayer(MqaAttentionBase):
         ):
             if _low_ratio_sources_break(attn_backend, forward_batch):
                 bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
+            elif _s19hg is not None and _s19hg.in_scope():
+                # [s19hg] compressor + indexer of the live rows as an eager break of the head graph
+                _s19hg.low_ratio_sources(attn_backend, self, x, q_lora, positions)
+            elif _s13tg is not None and _s13tg.in_scope():
+                # [s13tg] compressor + indexer as an eager break of the tail graph
+                _s13tg.low_ratio_sources(attn_backend, self, x, q_lora, positions)
             else:
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
@@ -2934,6 +3059,35 @@ class MQALayer(MqaAttentionBase):
                     attn_sink,
                     save_kv_cache,
                 )
+            elif _s19hg is not None and _s19hg.in_scope():
+                # [s19hg] the same call as below on the live rows, as an eager break of the head graph that writes
+                # this segment-allocated output (padding rows zeroed)
+                o = attn_q.new_empty(
+                    (*attn_q.shape[:-1], self.attn_mqa.v_head_dim), dtype=x.dtype
+                )
+                _s19hg.attention(
+                    attn_backend,
+                    attn_q,
+                    attn_k,
+                    o,
+                    self.attn_mqa,
+                    self.compress_ratio,
+                    attn_sink,
+                    save_kv_cache,
+                    inv_rope,
+                )
+            elif _s13tg is not None and _s13tg.in_scope():
+                # [s13tg] the same call as below, as an eager break of the tail graph
+                o = _s13tg.attention(
+                    attn_backend,
+                    attn_q,
+                    attn_k,
+                    self.attn_mqa,
+                    self.compress_ratio,
+                    attn_sink,
+                    save_kv_cache,
+                    inv_rope,
+                )
             else:
                 o = attn_backend.forward(
                     q=attn_q,
@@ -3081,6 +3235,15 @@ class MQALayer(MqaAttentionBase):
                         # One local group needs no grouped contraction; linear
                         # avoids materializing a transpose of the BF16 weight.
                         o = F.linear(o, wo_a_weight)
+                    elif (
+                        _GFX942_FP8_WO_A
+                        and forward_batch.forward_mode.is_extend_without_speculative()
+                        and o.dim() == 3
+                        and o.shape[0] >= _GFX942_FP8_WO_A_MIN_TOKENS
+                        and o.dtype == torch.bfloat16
+                        and not fuse_mxfp8_quant
+                    ):
+                        o = _gfx942_fp8_wo_a(self, o, wo_a_weight)
                     else:
                         wo_a = wo_a_weight.view(
                             self.n_local_groups, self.o_lora_rank, -1
@@ -4096,7 +4259,12 @@ class DeepseekV4Model(nn.Module):
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
             attn_backend = get_attn_backend()
-            tail = attn_backend.tail_forward_metadata.late_layer_tail
+            # [s15tm] a stand-in until the tail switch builds the tail metadata
+            tail = (
+                _s15tm.lazy_tail(attn_backend)
+                if _s15tm is not None
+                else attn_backend.tail_forward_metadata.late_layer_tail
+            )
             self._check_late_layer_tail_readers(forward_batch, tail)
         tail_in_graph = (
             tail is not None
@@ -4139,7 +4307,24 @@ class DeepseekV4Model(nn.Module):
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
-        for i in range(self.start_layer, self.end_layer):
+        _s19_first = self.start_layer
+        if _s19hg is not None and not _is_cuda:
+            # [s19hg] the full layers from a bucketed breakable graph (None: the eager loop runs them)
+            _s19hg_state = _s19hg.run(
+                self,
+                state,
+                positions,
+                input_ids,
+                input_ids_global,
+                forward_batch,
+                capture_dspark,
+                tail,
+                hash_ids,
+            )
+            if _s19hg_state is not None:
+                state = _s19hg_state
+                _s19_first = self.late_layer_start
+        for i in range(_s19_first, self.end_layer):
             if _is_cuda:
                 layer = self.layers[i]
                 if (
@@ -4163,6 +4348,8 @@ class DeepseekV4Model(nn.Module):
                         hidden_states, forward_batch, next=next_boundary
                     )
             if tail is not None and i == self.late_layer_start:
+                if _s15tm is not None:
+                    tail = _s15tm.resolve(tail)  # [s15tm] builds the deferred tail metadata
                 if self.tail_writes_source_kv:
                     source = self.layers[i]
                     if _is_hip and source.hc_boundary_fused:
@@ -4227,6 +4414,21 @@ class DeepseekV4Model(nn.Module):
                 positions = tail.positions
                 if hash_ids is not None:
                     hash_ids = tail.rows(hash_ids)
+                if _s13tg is not None and not _is_cuda:
+                    # [s13tg] the tail layers from one breakable graph (None: the eager loop below)
+                    _s13tg_state = _s13tg.run(
+                        self,
+                        state,
+                        positions,
+                        input_ids,
+                        input_ids_global,
+                        forward_batch,
+                        capture_dspark,
+                        tail,
+                    )
+                    if _s13tg_state is not None:
+                        state = _s13tg_state
+                        break
                 if use_tail_graph:
                     residual, pre, aux = self.decoder_replay_tail.run(
                         state=state,
@@ -4685,9 +4887,17 @@ class DeepseekV4Model(nn.Module):
             hidden_states = _scatter_tail_rows(
                 tail=tail, rows=hidden_states, num_tokens=num_tokens
             )
-            pre_hc_head = _scatter_tail_rows(
-                tail=tail, rows=pre_hc_head, num_tokens=num_tokens
-            )
+            capture = getattr(forward_batch, "capture_hidden_mode", None)
+            if (
+                _CP2_SKIP_PRE_HC
+                and is_cp_active(forward_batch)
+                and not (capture is not None and capture.need_capture())
+            ):
+                pre_hc_head = None
+            else:
+                pre_hc_head = _scatter_tail_rows(
+                    tail=tail, rows=pre_hc_head, num_tokens=num_tokens
+                )
 
         if capture_dspark:
             return (hidden_states, pre_hc_head), dspark_aux_hidden_states.finalize()
@@ -5136,6 +5346,13 @@ class DeepseekV4ForCausalLM(nn.Module):
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        import os as _cp4_os
+
+        if not is_nextn and _cp4_os.environ.get("SGLANG_GFX942_EMBED_EXACT", "0").lower() == "rep":
+            # [cp4] every TP rank keeps the whole input-embedding table (gfx942_embed_exact.py)
+            from sglang.srt.layers import gfx942_embed_exact as _cp4_embed
+
+            _cp4_embed.after_load(getattr(self.model, "embed_tokens", None))
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 

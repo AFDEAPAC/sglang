@@ -75,6 +75,11 @@ from sglang.srt.layers.joint_schema_head import (
 )
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import parallel_prompt_encode
+
+# [s15ls] SGLANG_GFX942_LINGER_SPIN_S: the event loop spins for a while after activity (gfx942_linger.py)
+_s15ls = None
+if float(os.environ.get("SGLANG_GFX942_LINGER_SPIN_S", "0") or 0) > 0:
+    from sglang.srt.managers import gfx942_linger as _s15ls
 from sglang.srt.managers.async_dynamic_batch_tokenizer import AsyncDynamicbatchTokenizer
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.embed_types import PositionalEmbeds
@@ -899,6 +904,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
+        if _s15ls is not None:
+            _s15ls.kick()  # [s15ls]
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
@@ -2480,6 +2487,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self._result_dispatcher(recv_obj)
             self.last_receive_tstamp = real_time()
             self.soft_watchdog.feed()
+            if _s15ls is not None:
+                _s15ls.kick()  # [s15ls]
 
     async def _handle_batch_output(
         self,

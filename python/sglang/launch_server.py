@@ -14,6 +14,43 @@ from sglang.srt.utils.common import suppress_noisy_warnings
 suppress_noisy_warnings()
 
 
+def _gfx942_apply_uclamp_min():
+    value = os.environ.get("SGLANG_GFX942_UCLAMP_MIN", "")
+    if not value:
+        return
+    import ctypes
+
+    class _SchedAttr(ctypes.Structure):
+        _fields_ = [
+            ("size", ctypes.c_uint32),
+            ("sched_policy", ctypes.c_uint32),
+            ("sched_flags", ctypes.c_uint64),
+            ("sched_nice", ctypes.c_int32),
+            ("sched_priority", ctypes.c_uint32),
+            ("sched_runtime", ctypes.c_uint64),
+            ("sched_deadline", ctypes.c_uint64),
+            ("sched_period", ctypes.c_uint64),
+            ("sched_util_min", ctypes.c_uint32),
+            ("sched_util_max", ctypes.c_uint32),
+        ]
+
+    # SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN; x86_64 __NR_sched_setattr
+    attr = _SchedAttr(size=ctypes.sizeof(_SchedAttr), sched_flags=0x08 | 0x10 | 0x20, sched_util_min=int(value))
+    libc = ctypes.CDLL(None, use_errno=True)
+    applied, failed = 0, []
+    for tid in os.listdir("/proc/self/task"):
+        if libc.syscall(314, int(tid), ctypes.byref(attr), 0) == 0:
+            applied += 1
+        else:
+            failed.append((tid, os.strerror(ctypes.get_errno())))
+    print(
+        f"[gfx942] SGLANG_GFX942_UCLAMP_MIN={value}: applied to {applied} thread(s), failed {failed}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+
 def run_server(server_args):
     """Run the server based on the gRPC flags and server_args.encoder_only."""
     # smg-grpc-servicer reads the raw `server_args.tokenizer_path`, which
@@ -68,6 +105,7 @@ def run_server(server_args):
 
 
 if __name__ == "__main__":
+    _gfx942_apply_uclamp_min()
     warnings.warn(
         "'python -m sglang.launch_server' is still supported, but "
         "'sglang serve' is the recommended entrypoint.\n"

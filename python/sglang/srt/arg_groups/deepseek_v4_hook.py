@@ -184,23 +184,45 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
                 f"backend for both phases, got prefill={prefill_backend!r}, "
                 f"decode={decode_backend!r}."
             )
+        import os
+
+        is_dsv41 = model_config_of(server_args).hf_config.model_type == "deepseek_v41"
+        # [cpport] V4.1 needs the gate; its late-layer tail keeps the CP layout
+        # (SGLANG_DSV41_HIP_PREFILL_CP_TAIL, on by default with the gate).
+        dsv41_hip_cp = is_dsv41 and os.environ.get(
+            "SGLANG_DSV41_HIP_PREFILL_CP", "0"
+        ).lower() in ("1", "true")
+        dsv41_hip_cp_tail = dsv41_hip_cp and os.environ.get(
+            "SGLANG_DSV41_HIP_PREFILL_CP_TAIL", "1"
+        ).lower() in ("1", "true")
         unsupported = (
             ("multiple nodes", cfg.nnodes > 1),
-            (
-                "DeepSeek-V4.1",
-                model_config_of(server_args).hf_config.model_type == "deepseek_v41",
-            ),
+            ("DeepSeek-V4.1", is_dsv41 and not dsv41_hip_cp),
             (
                 "decoder SWA bounded replay",
-                cfg.enable_decoder_swa_bounded_replay,
+                cfg.enable_decoder_swa_bounded_replay and not dsv41_hip_cp_tail,
             ),
             ("--enable-two-batch-overlap", cfg.enable_two_batch_overlap),
+            # The HIP prefill graph and its tail block have no CP metadata.
+            (
+                "the DeepSeek-V4.1 prefill CUDA graph",
+                dsv41_hip_cp
+                and cfg.cuda_graph_config.prefill.backend != Backend.DISABLED,
+            ),
         )
         for feature, enabled in unsupported:
             if enabled:
                 raise ValueError(
                     f"DeepSeekV4 prefill CP on HIP does not support {feature} yet."
                 )
+        if dsv41_hip_cp:
+            logger.warning(
+                "Experimental DeepSeek-V4.1 prefill CP on HIP: decoder SWA bounded "
+                "replay=%s (tail gate %s, cp decode attn TP %s).",
+                cfg.enable_decoder_swa_bounded_replay,
+                dsv41_hip_cp_tail,
+                cfg.enable_cp_decode_attn_tp,
+            )
 
     attn_dp_size = context_parallel_attn_dp_size(cfg, "DeepSeek-V4 context parallelism")
     declare_resolution(

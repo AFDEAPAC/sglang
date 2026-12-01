@@ -88,6 +88,10 @@ _FP8_MQA_TRITON_KCONV = (
     os.environ.get("SGLANG_DSV41_FP8_MQA_TRITON_KCONV", "0") == "1"
 )
 _FP8_MQA_CHECK = os.environ.get("SGLANG_DSV41_FP8_MQA_CHECK", "0") == "1"
+# [s13q] SGLANG_GFX942_FP8_MQA_EXACT_Q: the fp8 query quant of _fp8_mqa_logits_extend in one launch (gfx942_mqa_q.py)
+_s13q = None
+if os.environ.get("SGLANG_GFX942_FP8_MQA_EXACT_Q", "0").lower() in ("1", "true"):
+    from sglang.srt.layers.attention.dsv4 import gfx942_mqa_q as _s13q
 # gfx942 opt-in: the decode indexer's fused RoPE gathers freqs_cis[pos] itself instead of an index launch
 _GFX942_INDEXER_POS_GATHER = envs.SGLANG_GFX942_INDEXER_POS_GATHER.get()
 
@@ -194,6 +198,9 @@ def _fp8_mqa_logits_extend(
             )
 
             check_fake_fp4_query_to_fp8(query, weights, q8[:rows], w8[:rows])
+    elif _s13q is not None and _s13q.applies(query, weights, q8, w8):
+        # [s13q] the same per-(row, head) arithmetic as the loop below, one launch
+        _s13q.quant(query, weights, q8[:rows], w8[:rows])
     else:
         for r0 in range(0, rows, _Q_CONVERT_CHUNK):
             r1 = min(r0 + _Q_CONVERT_CHUNK, rows)
@@ -690,6 +697,7 @@ def low_ratio_index_topk_hip_extend(
     q_lora,
     pos,
     forward_batch: ForwardBatch,
+    rows_per_request=None,
 ) -> None:
     """Ragged prefill: the FlyDSL prefill kernel scores every token's visible compressed positions,
     candidate masks are published or applied per request, one paged top-k selects every row.
@@ -707,7 +715,11 @@ def low_ratio_index_topk_hip_extend(
 
     seq_lens_cpu = _as_int_list(forward_batch.seq_lens_cpu)
     # bounded replay counts cover only each request's tail
-    if metadata.late_layer_tail is not None:
+    if rows_per_request is not None:
+        # [cpport] interleave CP: x/pos hold this rank's rows while the compressed cache is
+        # replicated, so requests keep their grouping with rank-local row counts
+        extend_lens_cpu = list(rows_per_request)
+    elif metadata.late_layer_tail is not None:
         extend_lens_cpu = metadata.late_layer_tail.extend_seq_lens_cpu
     else:
         extend_lens_cpu = _as_int_list(forward_batch.extend_seq_lens_cpu)

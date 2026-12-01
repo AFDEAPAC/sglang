@@ -3110,8 +3110,29 @@ _HIP_WAVES_PER_SIMD = 2
 _HIP_SPLIT_COST = 0.2
 # Eager calls also run the Triton split-K path and log how the outputs compare.
 _HIP_CHECK = int(os.environ.get("SGLANG_GFX942_HIP_SPARSE_DECODE_CHECK", "0"))
+# [cpport] Prefill rows with more than 16 query heads (prefill CP keeps all heads on a rank) take one
+# launch per 16-head group into shared partials; one combine then reads every head.
+_HIP_HEAD_GROUPS = os.environ.get(
+    "SGLANG_GFX942_HIP_SPARSE_PREFILL_HEAD_GROUPS", os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0")
+).lower() in ("1", "true")
+# Also the pooled split-K rows (the CP late-layer tail, decode without CP decode attention TP).
+_HIP_HEAD_GROUPS_SPLITK = _HIP_HEAD_GROUPS and os.environ.get(
+    "SGLANG_GFX942_HIP_SPARSE_SPLITK_HEAD_GROUPS", "0"
+).lower() in ("1", "true")
 _hip_kernel = None
 _hip_kernel_prefill = None
+_hip_kernel_prefill_fused = None
+# [cp2hg] *_hg_gfx942 kernels: one launch over all 16-head groups
+_hip_kernel_hg = _hip_kernel_prefill_hg = _hip_kernel_prefill_fused_hg = None
+_HIP_HG_ONE = os.environ.get("SGLANG_GFX942_HIP_SPARSE_HG_ONE_LAUNCH", "0") == "1"
+_HIP_FUSED_COMBINE = os.environ.get("SGLANG_GFX942_HIP_SPARSE_PREFILL_FUSED_COMBINE", "0") == "1"
+_HIP_FUSED_CHECK = int(os.environ.get("SGLANG_GFX942_HIP_SPARSE_PREFILL_FUSED_CHECK", "0"))
+_hip_fused_checked = 0
+# [cp2] prefill CP head groups on the fused-combine kernel (needs ..._PREFILL_FUSED_COMBINE=1)
+_HIP_HG_FUSED = os.environ.get("SGLANG_GFX942_HIP_SPARSE_HG_FUSED", "1") == "1"
+# [mlashare] those head groups on one CTA per token, KV tiles gathered once (gfx942_mla_share.py)
+_HIP_MLA_SHARE = os.environ.get("SGLANG_GFX942_HIP_SPARSE_MLA_SHARE", "0") == "1"
+_hip_hg_fused_checked = 0
 _hip_zero: dict = {}
 _hip_checked = 0
 
@@ -3164,9 +3185,22 @@ class _HipArgs(ctypes.Structure):
     )
 
 
+class _HipArgsF(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = (
+        [("a", _HipArgs)]
+        + [(n, ctypes.c_void_p) for n in ("out", "lse", "sink", "freqs", "pos")]
+        + [
+            (n, ctypes.c_int32)
+            for n in ("o_t", "o_h", "lse_t", "lse_h", "fr_pos", "fr_d", "has_sink", "inv_rope", "pos_i64")
+        ]
+    )
+
+
 def _hip_sparse_decode_kernel():
     """The HIP sparse decode kernel, built with hipcc at first use; None when off or unavailable."""
-    global _hip_kernel, _hip_kernel_prefill
+    global _hip_kernel, _hip_kernel_prefill, _hip_kernel_prefill_fused
+    global _hip_kernel_hg, _hip_kernel_prefill_hg, _hip_kernel_prefill_fused_hg
     if _hip_kernel is None:
         _hip_kernel = False
         if envs.SGLANG_GFX942_HIP_SPARSE_DECODE.get() and is_gfx942_supported():
@@ -3185,6 +3219,10 @@ def _hip_sparse_decode_kernel():
                 check_hip(hip_lib().hipModuleLoad(ctypes.byref(mod), co.encode()), "load")
                 _hip_kernel = HipKernel(mod, "sparse_mla_decode_gfx942")
                 _hip_kernel_prefill = HipKernel(mod, "sparse_mla_prefill_gfx942")
+                _hip_kernel_prefill_fused = HipKernel(mod, "sparse_mla_prefill_fused_gfx942")
+                _hip_kernel_hg = HipKernel(mod, "sparse_mla_decode_hg_gfx942")
+                _hip_kernel_prefill_hg = HipKernel(mod, "sparse_mla_prefill_hg_gfx942")
+                _hip_kernel_prefill_fused_hg = HipKernel(mod, "sparse_mla_prefill_fused_hg_gfx942")
             except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
                 logger.warning(
                     "gfx942 HIP sparse decode unavailable, keeping the Triton kernel: %s", e
@@ -3214,7 +3252,15 @@ def _hip_dual_scope(
     total_tokens, h_q, d_qk = q.shape
     topk_main, topk_extra = idx_main.shape[1], idx_extra.shape[1]
     if (
-        h_q > 16
+        (
+            h_q > 16
+            and not (
+                _HIP_HEAD_GROUPS
+                and (not pooled or _HIP_HEAD_GROUPS_SPLITK)
+                and h_q % 16 == 0
+                and s_q == 1
+            )
+        )
         or d_qk != 512
         or topk_main % 16
         or topk_extra % 16
@@ -3235,6 +3281,11 @@ def _hip_dual_scope(
         return None
     if not pooled and envs.SGLANG_GFX942_HIP_SPARSE_PREFILL_SPLIT_QK.get():
         kernel = _hip_kernel_prefill
+    if h_q > 16:
+        return _hip_dual_scope_head_groups(
+            kernel, q, kv_main, idx_main, block_main, kv_extra, idx_extra, block_extra, sm_scale,
+            len_main, len_extra, attn_sink, s_q, inv_rope, pooled,
+        )
     device = q.device
     zero = _hip_zero.get(device)
     if zero is None:
@@ -3248,6 +3299,12 @@ def _hip_dual_scope(
     cs = _hip_splits(total_tokens, topk_main + topk_extra, device)
     splits = 2 * cs
     per_split = triton.cdiv(triton.cdiv(topk_main + topk_extra, splits), 16) * 16
+    if not pooled and cs == 1 and _HIP_FUSED_COMBINE and _hip_kernel_prefill_fused is not None:
+        return _hip_prefill_fused(
+            q, kv_m, idx_main, len_main, kv_e, idx_extra, len_extra, zero, sm_scale, block_main,
+            block_extra, total_tokens, h_q, s_q, topk_main, topk_extra, per_split, attn_sink, inv_rope,
+            kernel,
+        )
     if pooled:
         bufs = SplitKBufferPool.get_buffers(splits, total_tokens, h_q, DSV4_D_V, device)
         po, plse = bufs["partial_output"], bufs["partial_lse"]
@@ -3267,6 +3324,211 @@ def _hip_dual_scope(
     )
     kernel.launch(total_tokens * cs, args, torch.cuda.current_stream().cuda_stream, 256, 0)
     _launch_par_combine(po, plse, attn_sink, output, lse, splits, h_q, inv_rope)
+    return output, lse
+
+
+def _hip_prefill_fused(
+    q, kv_m, idx_main, len_main, kv_e, idx_extra, len_extra, zero, sm_scale, block_main, block_extra,
+    total_tokens, h_q, s_q, topk_main, topk_extra, per_split, attn_sink, inv_rope, unfused_kernel,
+):
+    global _hip_fused_checked
+    device = q.device
+    output = torch.empty(total_tokens, h_q, DSV4_D_V, dtype=torch.bfloat16, device=device)
+    lse = torch.empty(total_tokens, h_q, dtype=torch.float32, device=device)
+    sink = attn_sink.float().contiguous() if attn_sink is not None else None
+    if inv_rope is not None:
+        freqs_real, positions = inv_rope
+        positions = positions.view(-1)
+        assert freqs_real.dtype == torch.float32 and positions.dtype in (torch.int64, torch.int32)
+        fr = (freqs_real.data_ptr(), positions.data_ptr(), freqs_real.stride(0), freqs_real.stride(1),
+              int(positions.dtype == torch.int64))
+    else:
+        fr = (0, 0, 0, 0, 0)
+    base = _HipArgs(
+        q.data_ptr(), kv_m.data_ptr(), idx_main.data_ptr(), len_main.data_ptr(),
+        kv_e.data_ptr(), idx_extra.data_ptr(), len_extra.data_ptr(), zero.data_ptr(),
+        zero.data_ptr(), zero.data_ptr(), sm_scale, q.stride(0), q.stride(1),
+        kv_m.stride(0), block_main.bit_length() - 1, idx_main.stride(0),
+        kv_e.stride(0), block_extra.bit_length() - 1, idx_extra.stride(0),
+        0, 0, 0, 0, 0, 0, total_tokens, h_q, s_q, topk_main, topk_extra, per_split, 1,
+    )
+    args = _HipArgsF(
+        base, output.data_ptr(), lse.data_ptr(), sink.data_ptr() if sink is not None else 0, fr[0], fr[1],
+        output.stride(0), output.stride(1), lse.stride(0), lse.stride(1), fr[2], fr[3],
+        int(sink is not None), int(inv_rope is not None), fr[4],
+    )
+    _hip_kernel_prefill_fused.launch(total_tokens, args, torch.cuda.current_stream().cuda_stream, 256, 0)
+    if _HIP_FUSED_CHECK and _hip_fused_checked < _HIP_FUSED_CHECK:
+        _hip_fused_checked += 1
+        po = torch.empty(2, total_tokens, h_q, DSV4_D_V, dtype=torch.float32, device=device)
+        plse = torch.empty(2, total_tokens, h_q, dtype=torch.float32, device=device)
+        ref = torch.empty_like(output)
+        ref_lse = torch.empty_like(lse)
+        args2 = _HipArgs(
+            q.data_ptr(), kv_m.data_ptr(), idx_main.data_ptr(), len_main.data_ptr(),
+            kv_e.data_ptr(), idx_extra.data_ptr(), len_extra.data_ptr(), po.data_ptr(),
+            plse.data_ptr(), zero.data_ptr(), sm_scale, q.stride(0), q.stride(1),
+            kv_m.stride(0), block_main.bit_length() - 1, idx_main.stride(0),
+            kv_e.stride(0), block_extra.bit_length() - 1, idx_extra.stride(0),
+            po.stride(0), po.stride(1), po.stride(2), plse.stride(0), plse.stride(1), plse.stride(2),
+            total_tokens, h_q, s_q, topk_main, topk_extra, per_split, 1,
+        )
+        _hip_kernel_prefill.launch(total_tokens, args2, torch.cuda.current_stream().cuda_stream, 256, 0)
+        _launch_par_combine(po, plse, attn_sink, ref, ref_lse, 2, h_q, inv_rope)
+        d = (output.float() - ref.float()).abs()
+        fin = torch.isfinite(ref_lse)
+        dl = (lse[fin] - ref_lse[fin]).abs().max().item() if fin.any() else 0.0
+        logger.warning(
+            "[fused-combine check %d] T=%d h=%d max|out-ref|=%.3e mean=%.3e bitexact=%.4f max|lse-ref|=%.3e "
+            "inf_match=%s", _hip_fused_checked, total_tokens, h_q, d.max().item(), d.mean().item(),
+            (d == 0).float().mean().item(), dl, bool((torch.isfinite(lse) == fin).all()),
+        )
+    return output, lse
+
+
+def _hip_dual_scope_head_groups(
+    kernel, q, kv_main, idx_main, block_main, kv_extra, idx_extra, block_extra, sm_scale,
+    len_main, len_extra, attn_sink, s_q, inv_rope, pooled=False,
+):
+    """The kernel on each 16-head slice of q, writing its slice of shared [splits, T, h_q] partials
+    (the kernel takes q and partial strides); the par combine then runs once over all h_q heads."""
+    total_tokens, h_q, _ = q.shape
+    topk_main, topk_extra = idx_main.shape[1], idx_extra.shape[1]
+    device = q.device
+    zero = _hip_zero.get(device)
+    if zero is None:
+        zero = _hip_zero[device] = torch.zeros(640, dtype=torch.uint8, device=device)
+    if q.dtype != torch.bfloat16 or not q.is_contiguous():
+        q = q.to(torch.bfloat16).contiguous()
+    kv_m = kv_main.view(torch.uint8)
+    kv_e = kv_extra.view(torch.uint8)
+    len_main = len_main.to(torch.int32)
+    len_extra = len_extra.to(torch.int32)
+    cs = _hip_splits(total_tokens, topk_main + topk_extra, device)
+    splits = 2 * cs
+    per_split = triton.cdiv(triton.cdiv(topk_main + topk_extra, splits), 16) * 16
+    if (
+        not pooled
+        and cs == 1
+        and _HIP_FUSED_COMBINE
+        and _HIP_HG_FUSED
+        and _hip_kernel_prefill_fused is not None
+    ):
+        if _HIP_MLA_SHARE:
+            # [mlashare] the shared-gather kernel where it applies (64 heads), else the head-group kernel
+            from . import gfx942_mla_share as _mla_share
+
+            shared = _mla_share.prefill(
+                q, kv_m, idx_main, len_main, kv_e, idx_extra, len_extra, sm_scale, block_main, block_extra,
+                total_tokens, h_q, s_q, topk_main, topk_extra, per_split, attn_sink, inv_rope,
+            )
+            if shared is not None:
+                return shared
+        return _hip_head_groups_fused(
+            q, kv_m, idx_main, len_main, kv_e, idx_extra, len_extra, zero, sm_scale, block_main,
+            block_extra, total_tokens, h_q, s_q, topk_main, topk_extra, per_split, attn_sink, inv_rope,
+            kernel,
+        )
+    if pooled:
+        bufs = SplitKBufferPool.get_buffers(splits, total_tokens, h_q, DSV4_D_V, device)
+        po, plse = bufs["partial_output"], bufs["partial_lse"]
+    else:
+        po = torch.empty(splits, total_tokens, h_q, DSV4_D_V, dtype=torch.float32, device=device)
+        plse = torch.empty(splits, total_tokens, h_q, dtype=torch.float32, device=device)
+    output = torch.empty(total_tokens, h_q, DSV4_D_V, dtype=torch.bfloat16, device=device)
+    lse = torch.empty(total_tokens, h_q, dtype=torch.float32, device=device)
+    stream = torch.cuda.current_stream().cuda_stream
+    kernel_hg = None
+    if _HIP_HG_ONE:
+        kernel_hg = _hip_kernel_prefill_hg if kernel is _hip_kernel_prefill else (
+            _hip_kernel_hg if kernel is _hip_kernel else None
+        )
+    for h0 in range(0, h_q, h_q if kernel_hg is not None else 16):
+        qg, pog, plg = q[:, h0 : h0 + 16], po[:, :, h0 : h0 + 16], plse[:, :, h0 : h0 + 16]
+        args = _HipArgs(
+            qg.data_ptr(), kv_m.data_ptr(), idx_main.data_ptr(), len_main.data_ptr(),
+            kv_e.data_ptr(), idx_extra.data_ptr(), len_extra.data_ptr(), pog.data_ptr(),
+            plg.data_ptr(), zero.data_ptr(), sm_scale, qg.stride(0), qg.stride(1),
+            kv_m.stride(0), block_main.bit_length() - 1, idx_main.stride(0),
+            kv_e.stride(0), block_extra.bit_length() - 1, idx_extra.stride(0),
+            pog.stride(0), pog.stride(1), pog.stride(2), plg.stride(0), plg.stride(1), plg.stride(2),
+            total_tokens, 16, s_q, topk_main, topk_extra, per_split, cs,
+        )
+        if kernel_hg is not None:
+            kernel_hg.launch(total_tokens * cs * (h_q // 16), args, stream, 256, 0)
+        else:
+            kernel.launch(total_tokens * cs, args, stream, 256, 0)
+    _launch_par_combine(po, plse, attn_sink, output, lse, splits, h_q, inv_rope)
+    return output, lse
+
+
+def _hip_head_groups_fused(
+    q, kv_m, idx_main, len_main, kv_e, idx_extra, len_extra, zero, sm_scale, block_main, block_extra,
+    total_tokens, h_q, s_q, topk_main, topk_extra, per_split, attn_sink, inv_rope, unfused_kernel,
+):
+    """The fused-combine prefill kernel on each 16-head slice of q, writing that slice of the [T, h_q]
+    output and lse directly (the kernel takes q, output and lse strides; sink is offset per slice)."""
+    global _hip_hg_fused_checked
+    device = q.device
+    output = torch.empty(total_tokens, h_q, DSV4_D_V, dtype=torch.bfloat16, device=device)
+    lse = torch.empty(total_tokens, h_q, dtype=torch.float32, device=device)
+    sink = attn_sink.float().contiguous() if attn_sink is not None else None
+    if inv_rope is not None:
+        freqs_real, positions = inv_rope
+        positions = positions.view(-1)
+        assert freqs_real.dtype == torch.float32 and positions.dtype in (torch.int64, torch.int32)
+        fr = (freqs_real.data_ptr(), positions.data_ptr(), freqs_real.stride(0), freqs_real.stride(1),
+              int(positions.dtype == torch.int64))
+    else:
+        fr = (0, 0, 0, 0, 0)
+    stream = torch.cuda.current_stream().cuda_stream
+    hg_one = _HIP_HG_ONE and _hip_kernel_prefill_fused_hg is not None
+    for h0 in range(0, h_q, h_q if hg_one else 16):
+        qg, og, lg = q[:, h0 : h0 + 16], output[:, h0 : h0 + 16], lse[:, h0 : h0 + 16]
+        base = _HipArgs(
+            qg.data_ptr(), kv_m.data_ptr(), idx_main.data_ptr(), len_main.data_ptr(),
+            kv_e.data_ptr(), idx_extra.data_ptr(), len_extra.data_ptr(), zero.data_ptr(),
+            zero.data_ptr(), zero.data_ptr(), sm_scale, qg.stride(0), qg.stride(1),
+            kv_m.stride(0), block_main.bit_length() - 1, idx_main.stride(0),
+            kv_e.stride(0), block_extra.bit_length() - 1, idx_extra.stride(0),
+            0, 0, 0, 0, 0, 0, total_tokens, 16, s_q, topk_main, topk_extra, per_split, 1,
+        )
+        args = _HipArgsF(
+            base, og.data_ptr(), lg.data_ptr(), sink[h0 : h0 + 16].data_ptr() if sink is not None else 0,
+            fr[0], fr[1], og.stride(0), og.stride(1), lg.stride(0), lg.stride(1), fr[2], fr[3],
+            int(sink is not None), int(inv_rope is not None), fr[4],
+        )
+        if hg_one:
+            _hip_kernel_prefill_fused_hg.launch(total_tokens * (h_q // 16), args, stream, 256, 0)
+        else:
+            _hip_kernel_prefill_fused.launch(total_tokens, args, stream, 256, 0)
+    if _HIP_FUSED_CHECK and _hip_hg_fused_checked < _HIP_FUSED_CHECK:
+        _hip_hg_fused_checked += 1
+        po = torch.empty(2, total_tokens, h_q, DSV4_D_V, dtype=torch.float32, device=device)
+        plse = torch.empty(2, total_tokens, h_q, dtype=torch.float32, device=device)
+        ref = torch.empty_like(output)
+        ref_lse = torch.empty_like(lse)
+        for h0 in range(0, h_q, 16):
+            qg, pog, plg = q[:, h0 : h0 + 16], po[:, :, h0 : h0 + 16], plse[:, :, h0 : h0 + 16]
+            args2 = _HipArgs(
+                qg.data_ptr(), kv_m.data_ptr(), idx_main.data_ptr(), len_main.data_ptr(),
+                kv_e.data_ptr(), idx_extra.data_ptr(), len_extra.data_ptr(), pog.data_ptr(),
+                plg.data_ptr(), zero.data_ptr(), sm_scale, qg.stride(0), qg.stride(1),
+                kv_m.stride(0), block_main.bit_length() - 1, idx_main.stride(0),
+                kv_e.stride(0), block_extra.bit_length() - 1, idx_extra.stride(0),
+                pog.stride(0), pog.stride(1), pog.stride(2), plg.stride(0), plg.stride(1), plg.stride(2),
+                total_tokens, 16, s_q, topk_main, topk_extra, per_split, 1,
+            )
+            unfused_kernel.launch(total_tokens, args2, stream, 256, 0)
+        _launch_par_combine(po, plse, attn_sink, ref, ref_lse, 2, h_q, inv_rope)
+        d = (output.float() - ref.float()).abs()
+        fin = torch.isfinite(ref_lse)
+        dl = (lse[fin] - ref_lse[fin]).abs().max().item() if fin.any() else 0.0
+        logger.warning(
+            "[cp2 head-group fused check %d] T=%d h=%d max|out-ref|=%.3e mean=%.3e bitexact=%.4f "
+            "max|lse-ref|=%.3e inf_match=%s", _hip_hg_fused_checked, total_tokens, h_q, d.max().item(),
+            d.mean().item(), (d == 0).float().mean().item(), dl, bool((torch.isfinite(lse) == fin).all()),
+        )
     return output, lse
 
 

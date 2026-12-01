@@ -47,6 +47,30 @@ if TYPE_CHECKING:
 
 _is_gfx95_supported = is_gfx95_supported()
 
+# [cp3] SGLANG_DSV41_HIP_PREFILL_CP_MOE_*: the CP extend's MoE operands (gfx942_cp_moe.py)
+import os as _cp3_os
+
+_cp3_moe = None
+if _cp3_os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in ("1", "true"):
+    from sglang.srt.models.deepseek_common.amd import gfx942_cp_moe as _cp3_module
+
+    _cp3_moe = _cp3_module if _cp3_module.ENABLED else None
+    # [cp4] SGLANG_DSV41_HIP_PREFILL_CP_MOE_ACCUM / _RS_NCCL / _SDMA_AG: the MoE body of gfx942_cp4_moe.py
+    from sglang.srt.models.deepseek_common.amd import gfx942_cp4_moe as _cp4_module
+
+    _cp4_module.install(_cp3_module)
+    # [rsq] SGLANG_DSV41_HIP_PREFILL_CP_MOE_RS_Q8=1: the CP MoE reduce-scatter in int8 (gfx942_cp_rsq.py)
+    import os as _rsq_os
+
+    if _rsq_os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_MOE_RS_Q8", "0").lower() in ("1", "true"):
+        from sglang.srt.models.deepseek_common.amd import gfx942_cp_rsq as _rsq_module
+
+        _rsq_module.install(_cp4_module)
+# [cp3] SGLANG_GFX942_MOE_DUMP_DIR: debug dump of the MoE input / output rows (gfx942_moe_dump.py)
+_cp3_dump = None
+if _cp3_os.environ.get("SGLANG_GFX942_MOE_DUMP_DIR"):
+    from sglang.srt.models.deepseek_common.amd import gfx942_moe_dump as _cp3_dump
+
 
 def _prepare_ffn_input(layer, hidden_states, residual, post, comb, forward_batch):
     """Close attention and prepare the FFN with the platform's mHC policy."""
@@ -325,6 +349,45 @@ class NonCudaDecoderMixin:
         return hidden_states, residual, post, comb
 
     def _run_moe_ffn_dp_sync(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        input_ids: Optional[torch.Tensor],
+        input_ids_global: Optional[torch.Tensor],
+        return_moe_output: bool = False,
+    ) -> Union[torch.Tensor, deepseek_v2.MoEOutput]:
+        if _cp3_moe is not None:
+            # [cp3] CP extend: locally routed / fp8 MoE operands, optionally chunked under a side stream
+            out = _cp3_moe.run(
+                self,
+                hidden_states,
+                forward_batch,
+                input_ids,
+                input_ids_global,
+                stock=lambda: self._cp3_stock_moe(
+                    hidden_states,
+                    forward_batch,
+                    input_ids=input_ids,
+                    input_ids_global=input_ids_global,
+                ),
+            )
+            if out is not None:
+                if _cp3_dump is not None:
+                    out = _cp3_dump.dump(self, hidden_states, out, forward_batch)
+                return out
+        out = self._cp3_stock_moe(
+            hidden_states,
+            forward_batch,
+            input_ids=input_ids,
+            input_ids_global=input_ids_global,
+            return_moe_output=return_moe_output,
+        )
+        if _cp3_dump is not None:
+            out = _cp3_dump.dump(self, hidden_states, out, forward_batch)
+        return out
+
+    def _cp3_stock_moe(
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
