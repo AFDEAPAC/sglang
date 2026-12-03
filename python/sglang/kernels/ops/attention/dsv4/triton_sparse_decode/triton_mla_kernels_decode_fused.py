@@ -3061,42 +3061,54 @@ def _apply_inv_rope_standalone(
 
 class SplitKBufferPool:
     """
-    Pre-allocated buffer pool for split-K intermediate tensors.
+    Buffer pool for split-K intermediate tensors.
 
-    Caches intermediate buffers to avoid repeated allocations.
+    Only buffers requested during CUDA graph capture are cached: a graph replays into
+    the addresses it captured, so those buffers must outlive it. Eager calls get fresh
+    tensors from the caching allocator, since their total_tokens follows the batch
+    (prefill / extend rows, the CP late-layer tail) and caching one buffer per row count
+    grows without bound.
     """
 
     _buffers = {}
     _device = None
+
+    @staticmethod
+    def _allocate(
+        split_k: int, total_tokens: int, h_q: int, d_v: int, device: torch.device
+    ):
+        partial_output = torch.empty(
+            split_k, total_tokens, h_q, d_v, dtype=torch.float32, device=device
+        )
+        partial_lse = torch.empty(
+            split_k, total_tokens, h_q, dtype=torch.float32, device=device
+        )
+        return {
+            "partial_output": partial_output,
+            "partial_lse": partial_lse,
+            "stride_po": partial_output.stride(),
+            "stride_plse": partial_lse.stride(),
+        }
 
     @classmethod
     def get_buffers(
         cls, split_k: int, total_tokens: int, h_q: int, d_v: int, device: torch.device
     ):
         """Get or create intermediate buffers for the given configuration."""
+        if not torch.cuda.is_current_stream_capturing():
+            return cls._allocate(split_k, total_tokens, h_q, d_v, device)
+
         key = (split_k, total_tokens, h_q, d_v, device)
 
         if key not in cls._buffers or cls._device != device:
             cls._device = device
-            partial_output = torch.empty(
-                split_k, total_tokens, h_q, d_v, dtype=torch.float32, device=device
-            )
-            partial_lse = torch.empty(
-                split_k, total_tokens, h_q, dtype=torch.float32, device=device
-            )
-
-            cls._buffers[key] = {
-                "partial_output": partial_output,
-                "partial_lse": partial_lse,
-                "stride_po": partial_output.stride(),
-                "stride_plse": partial_lse.stride(),
-            }
+            cls._buffers[key] = cls._allocate(split_k, total_tokens, h_q, d_v, device)
 
         return cls._buffers[key]
 
     @classmethod
     def clear(cls):
-        """Clear all cached buffers."""
+        """Clear all cached buffers (unsafe while a captured graph still uses them)."""
         cls._buffers.clear()
         cls._device = None
 
