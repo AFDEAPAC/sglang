@@ -17,6 +17,9 @@ from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     build_speculative_verify_target_probs,
 )
+from sglang.srt.speculative.dspark_components import (  # [dspark-parity]
+    dspark_sampling_parity as _dspark_parity,
+)
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
@@ -120,6 +123,7 @@ def _accept_sampling_core(
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
         )
+    target_probs = _dspark_parity.filter_min_p(target_probs, sampling_info)  # [dspark-parity]
     (
         retrieve_index,
         retrieve_next_token,

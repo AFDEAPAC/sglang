@@ -4006,6 +4006,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_mask_cpu = None
             self.mamba_track_mask_next_cpu = None
             self.mamba_decode_batch_idx_cpu = None
+            if self.spec_algorithm.is_dspark():  # [dspark-parity]
+                from sglang.srt.speculative.dspark_components.dspark_sampling_parity import (
+                    cumulate_penalty_tokens,
+                )
+
+                cumulate_penalty_tokens(self)
             spec_prepare_for_decode(self)
             return
 

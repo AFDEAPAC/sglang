@@ -57,6 +57,9 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
     VerifyWindow,
     apply_logits_adjustments_strided,
 )
+from sglang.srt.speculative.dspark_components import (  # [dspark-parity]
+    dspark_sampling_parity as _dspark_parity,
+)
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
@@ -92,6 +95,8 @@ def target_uses_fused_argmax(target_worker) -> bool:
 def verify_logits_adjustments_are_noop(sampling_info) -> bool:
     if sampling_info is None:
         return True
+    if _dspark_parity.requires_eager(sampling_info):  # [dspark-parity]
+        return False
     if sampling_info.has_custom_logit_processor:
         return False
     if getattr(sampling_info, "acc_linear_penalties", None) is not None:
@@ -339,6 +344,9 @@ class TargetVerifyExecutor:
                 sampling_info=sampling_info,
                 draft_token_num=verify_w,
             )
+            _dspark_parity.adjust_verify_logits(  # [dspark-parity]
+                result.logits_output.next_token_logits, sampling_info, verify_w
+            )
 
         return result
 
@@ -527,6 +535,9 @@ class TargetVerifyExecutor:
             next_token_logits=strided_logits,
             sampling_info=sampling_info,
             verify_num_draft_tokens=stride,
+        )
+        _dspark_parity.adjust_verify_logits(  # [dspark-parity]
+            strided_logits, sampling_info, stride
         )
         logits_output.next_token_logits = strided_logits
         logits_output.hidden_states = hidden_strided
@@ -1221,6 +1232,7 @@ def _blockwise_rejection_applies(
         and not block_verification
         and not sampling_info.need_top_k_sampling
         and not sampling_info.need_top_p_sampling
+        and not _dspark_parity.min_p_active(sampling_info)  # [dspark-parity]
     )
 
 
