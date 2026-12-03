@@ -97,6 +97,25 @@ _CP_DSPARK = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in (
     "1",
     "true",
 ) and os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_DSPARK", "0").lower() in ("1", "true")
+# [vcp] SGLANG_DSV41_HIP_PREFILL_CP_VISION=1: a CP extend with image inputs runs the model's
+# prepare_language_model_inputs (image features merged, image pad ids -> image_token_id) on the full sequence before
+# the CP split; the early text embedding is skipped for it.
+_VCP = os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in (
+    "1",
+    "true",
+) and os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_VISION", "0").lower() in ("1", "true")
+_vcp_seen = [False]
+
+
+def _vcp_mm_batch(model, forward_batch) -> bool:
+    """[vcp] A CP extend with multimodal inputs for a model with a vision tower (V4.1)."""
+    mm = getattr(forward_batch, "mm_inputs", None)
+    return (
+        getattr(model, "vision", None) is not None
+        and hasattr(model, "prepare_language_model_inputs")
+        and mm is not None
+        and any(x is not None for x in mm)
+    )
 
 
 def _cpds_check_full_rows(hidden_states, forward_batch) -> None:
@@ -342,6 +361,7 @@ class EagerRunner(BaseRunner):
                 and kwargs.get("input_embeds") is None
                 and not get_parallel().enable_cp_tp_group_sharing
                 and getattr(model_runner.model, "prepare_cp_inputs", None) is None
+                and not (_VCP and _vcp_mm_batch(model_runner.model, forward_batch))  # [vcp]
             ):
                 # [cp2] _execute_extend_cp takes these; the TP all-reduce overlaps the metadata below
                 kwargs["input_embeds"] = model_runner.model.get_input_embeddings()(
@@ -434,6 +454,7 @@ class EagerRunner(BaseRunner):
         rank-local slice, then gather hidden states before the logits step.
         """
         model = self.model_runner.model
+        complete_input_ids = forward_batch.input_ids  # [vcp]
 
         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
             input_embeds, positions, model_kwargs = prepare_inputs(
@@ -441,6 +462,14 @@ class EagerRunner(BaseRunner):
             )
         else:
             input_embeds = kwargs.get("input_embeds")
+            if _VCP and _vcp_mm_batch(model, forward_batch):
+                # [vcp] the image rows merged and the model ids for the whole sequence; the split below shards both
+                complete_input_ids, input_embeds = model.prepare_language_model_inputs(
+                    forward_batch.input_ids, forward_batch, input_embeds
+                )
+                if not _vcp_seen[0]:
+                    _vcp_seen[0] = True
+                    logger.warning("[vcp] CP extend with image inputs: features merged before the CP split")
             if input_embeds is None:
                 input_embeds = model.get_input_embeddings()(forward_batch.input_ids)
             positions = forward_batch.positions
@@ -452,7 +481,7 @@ class EagerRunner(BaseRunner):
             input_embeds,
             positions,
             forward_batch,
-            forward_batch.input_ids,
+            complete_input_ids,  # [vcp] was: forward_batch.input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
             hidden_states = model.model(
@@ -522,7 +551,7 @@ class EagerRunner(BaseRunner):
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
         return model.logits_processor(
-            forward_batch.input_ids,
+            complete_input_ids,  # [vcp] was: forward_batch.input_ids,
             hidden_states,
             model.lm_head,
             forward_batch,

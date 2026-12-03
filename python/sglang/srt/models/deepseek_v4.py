@@ -203,6 +203,54 @@ import os as _s15_os
 _s15tm = None
 if _s15_os.environ.get("SGLANG_GFX942_TAIL_META_ASYNC", "0").lower() in ("1", "true"):
     from sglang.srt.layers.attention import gfx942_tail_meta as _s15tm
+# [vcp] SGLANG_DSV41_HIP_PREFILL_CP_VISION=1 (with SGLANG_DSV41_HIP_PREFILL_CP=1): V4.1 image input under HIP prefill
+# CP. The vision tower is replicated per rank; EagerRunner._execute_extend_cp merges the image features and maps image
+# pad ids to image_token_id on the full sequence before the CP split; the bounded-replay tail of an image batch reads
+# its rows' ids in the CP MoE's gather order (_vcp_tail_ids_global).
+_VCP = _s15_os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP", "0").lower() in (
+    "1",
+    "true",
+) and _s15_os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_VISION", "0").lower() in ("1", "true")
+
+
+def _vcp_has_mm(forward_batch) -> bool:
+    """[vcp] A batch with multimodal inputs (prepare_language_model_inputs merges them)."""
+    mm = getattr(forward_batch, "mm_inputs", None)
+    return mm is not None and any(x is not None for x in mm)
+
+
+def _vcp_cp_vision_ok() -> bool:
+    """[vcp] HIP prefill CP may build the vision tower: it is replicated per rank (no TP / CP collective)."""
+    if not (_VCP and _is_hip and get_moe_a2a_backend().is_none()):
+        return False
+    logger.warning(
+        "[vcp] V4.1 vision with prefill CP (attn_cp_size %d): image features merge before the CP split",
+        get_parallel().attn_cp_size,
+    )
+    return True
+
+
+def _vcp_tail_ids_global(tail, input_ids_global: torch.Tensor) -> torch.Tensor:
+    """[vcp] The bounded-replay tail rows' ids in the order the CP MoE all-gathers those rows: rank-major, each rank's
+    rows padded to the tail's largest share (tail.cp_metadata). Read from the main layout's rank-major ids
+    (cp_interleave_input_ids) at the rows' global extend indices; no collective."""
+    meta = tail.cp_metadata
+    rows = tail.global_token_indices
+    if meta is None or meta.gather_index is None or rows is None:
+        raise RuntimeError("[vcp] CP bounded-replay tail without its layout: image routing ids cannot be placed")
+    cp = get_parallel().attn_cp_size
+    rank_len = input_ids_global.shape[0] // cp
+    src = (rows % cp) * rank_len + torch.div(rows, cp, rounding_mode="floor")
+    out = input_ids_global.new_zeros(cp * int(meta.per_rank_actual_token[0]))
+    return out.index_copy_(0, meta.gather_index, input_ids_global.index_select(0, src))
+
+
+def _vcp_logit_ids(model, forward_batch) -> torch.Tensor:
+    """[vcp] The ids a CP extend's logits read: image pad ids as image_token_id, as forward() hands them."""
+    ids = forward_batch.input_ids
+    if _VCP and getattr(model, "vision", None) is not None and _vcp_has_mm(forward_batch):
+        ids = ids.masked_fill(ids >= MM_PAD_SHIFT_VALUE, model.config.image_token_id)
+    return ids
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
@@ -4411,7 +4459,11 @@ class DeepseekV4Model(nn.Module):
                 if not (
                     get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none()
                 ):
-                    input_ids_global = tail.rows(input_ids_global)
+                    if _VCP and cp_extend and self.late_layer_vl_routing and _vcp_has_mm(forward_batch):
+                        # [vcp] vision routing reads these: the tail rows' ids in the CP MoE's gather order
+                        input_ids_global = _vcp_tail_ids_global(tail, input_ids_global)
+                    else:
+                        input_ids_global = tail.rows(input_ids_global)
                 positions = tail.positions
                 if hash_ids is not None:
                     hash_ids = tail.rows(hash_ids)
@@ -4972,7 +5024,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             and not getattr(config, "language_model_only", False)
         ):
             if (
-                get_parallel().attn_cp_size != 1
+                (get_parallel().attn_cp_size != 1 and not _vcp_cp_vision_ok())  # [vcp]
                 or get_parallel().pp_group.world_size != 1
                 or not (
                     get_moe_a2a_backend().is_none()
@@ -5328,7 +5380,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         # pre_hc_head stays local: with aux states the logits never read it (sglang #45096).
         return self._postprocess_output(
             ((hidden_states, None), aux_hidden_states),
-            forward_batch.input_ids,
+            _vcp_logit_ids(self, forward_batch),  # [vcp] was: forward_batch.input_ids,
             forward_batch,
         )
 

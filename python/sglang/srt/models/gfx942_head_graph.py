@@ -55,6 +55,9 @@ def _on(name, default="0"):
 
 
 ENABLED = _on("SGLANG_GFX942_HEAD_GRAPH")
+# [vcp] SGLANG_DSV41_HIP_PREFILL_CP_VISION=1: a batch with multimodal inputs runs the eager layers ('mm'): the captured
+# layers route every row as text
+_VCP = _on("SGLANG_DSV41_HIP_PREFILL_CP") and _on("SGLANG_DSV41_HIP_PREFILL_CP_VISION")
 _CP_SIZES = {int(x) for x in os.environ.get("SGLANG_GFX942_HEAD_GRAPH_CP", "8").replace(" ", "").split(",") if x}
 _MIN_TOKENS = int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_MIN_TOKENS", "512"))
 _MAX_TOKENS = int(os.environ.get("SGLANG_GFX942_HEAD_GRAPH_MAX_TOKENS", "8192"))
@@ -687,6 +690,8 @@ def _ineligible(model, state, positions, input_ids, input_ids_global, fb, captur
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.runtime_context import get_parallel
 
+    if _VCP and getattr(fb, "mm_inputs", None) is not None and any(x is not None for x in fb.mm_inputs):
+        return "mm"  # [vcp]
     if capture_dspark and not _dspark_eligible(model):
         return "dspark"
     if tail is None or model.late_layer_start is None or model.late_layer_start <= model.start_layer:

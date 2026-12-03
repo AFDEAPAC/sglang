@@ -49,6 +49,9 @@ def _on(name):
 
 
 ENABLED = _on("SGLANG_GFX942_TAIL_GRAPH")
+# [vcp] SGLANG_DSV41_HIP_PREFILL_CP_VISION=1: a batch with multimodal inputs runs the eager tail ('mm'): the captured
+# layers route every row as text
+_VCP = _on("SGLANG_DSV41_HIP_PREFILL_CP") and _on("SGLANG_DSV41_HIP_PREFILL_CP_VISION")
 _CHECK = int(os.environ.get("SGLANG_GFX942_TAIL_GRAPH_CHECK", "0"))
 _WARM = int(os.environ.get("SGLANG_GFX942_TAIL_GRAPH_WARM", "2"))
 _ROWS = int(os.environ.get("SGLANG_GFX942_TAIL_GRAPH_ROWS", "128"))
@@ -268,6 +271,10 @@ def _ready_tokens():
 def _ineligible(model, state, fb, capture_dspark, tail, dspark_layers=None):
     from sglang.srt.models.deepseek_v4_mhc import HcPending
 
+    if _VCP and getattr(fb, "mm_inputs", None) is not None and any(x is not None for x in fb.mm_inputs):
+        if not _st["skip"].get("mm"):
+            logger.warning("[vcp] [s13tg] first skip 'mm': a batch with multimodal inputs runs the eager tail layers")
+        return "mm"
     if capture_dspark and not dspark_layers:  # [cpdsg] run()'s _dspark_layers
         return "dspark"
     if tail is None or getattr(tail, "cp_metadata", None) is None:

@@ -55,6 +55,9 @@ CHUNKS = max(1, int(os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_MOE_CHUNKS", "1"
 MIN_ROWS = int(os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_MOE_MIN_ROWS", "256"))
 _CHECK = int(os.environ.get("SGLANG_DSV41_HIP_PREFILL_CP_MOE_CHECK", "0"))
 ENABLED = LOCAL_ROUTER or (_CP and CHUNKS > 1)
+# [vcp] SGLANG_DSV41_HIP_PREFILL_CP_VISION=1: the local router routes with the text bias (experts called with
+# input_ids=None), so a batch with image inputs keeps the stock CP MoE at layers with vision routing
+_VCP = _CP and _on("SGLANG_DSV41_HIP_PREFILL_CP_VISION")
 
 _META = 16  # fp32 columns per row: scale, top-k weights, top-k ids (bits)
 _state = {"checks": 0, "calls": 0, "announced": False}
@@ -149,6 +152,18 @@ def _moe_supported(moe):
     return True, "ok"
 
 
+def _vcp_vision_batch(layer, fb):
+    """[vcp] A batch with multimodal inputs at a layer with vision routing (gate.e_score_correction_bias_vl)."""
+    gate = getattr(getattr(layer, "mlp", None), "gate", None)
+    mm = getattr(fb, "mm_inputs", None)
+    if getattr(gate, "e_score_correction_bias_vl", None) is None or mm is None or not any(x is not None for x in mm):
+        return False
+    if not _state.get("vcp_note"):
+        _state["vcp_note"] = True
+        logger.warning("[vcp] [cp3] image batch: the stock CP MoE routes it (vision bias)")
+    return True
+
+
 def _eligible(layer, x, fb):
     from sglang.srt.layers.cp.utils import is_cp_active
     from sglang.srt.layers.moe import get_moe_a2a_backend
@@ -158,6 +173,8 @@ def _eligible(layer, x, fb):
         return False
     if not (fb.forward_mode.is_extend() and is_cp_active(fb)):
         return False
+    if _VCP and _vcp_vision_batch(layer, fb):  # [vcp]
+        return False  # [vcp]
     if torch.cuda.is_current_stream_capturing() or not get_moe_a2a_backend().is_none():
         return False
     if getattr(layer.config, "model_type", None) != "deepseek_v41":
