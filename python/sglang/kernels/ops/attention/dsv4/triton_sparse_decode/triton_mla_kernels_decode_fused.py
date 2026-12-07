@@ -3068,10 +3068,40 @@ class SplitKBufferPool:
     tensors from the caching allocator, since their total_tokens follows the batch
     (prefill / extend rows, the CP late-layer tail) and caching one buffer per row count
     grows without bound.
+
+    The cached bytes are capped by SGLANG_SPLITK_POOL_MAX_MB, so a longer list of captured
+    batch sizes or a larger split_k fails the capture at startup instead of quietly holding
+    more device memory outside the KV pool.
     """
+
+    _MB = 1 << 20
 
     _buffers = {}
     _device = None
+    _cached_bytes = 0
+
+    @staticmethod
+    def _nbytes(split_k: int, total_tokens: int, h_q: int, d_v: int) -> int:
+        # partial_output and partial_lse as _allocate lays them out, both float32.
+        return split_k * total_tokens * h_q * (d_v + 1) * torch.float32.itemsize
+
+    @classmethod
+    def _check_limit(cls, key, nbytes: int) -> None:
+        limit_mb = envs.SGLANG_SPLITK_POOL_MAX_MB.get()
+        total = cls._cached_bytes + nbytes
+        if limit_mb <= 0 or total <= limit_mb * cls._MB:
+            return
+        split_k, total_tokens, h_q, d_v, device = key
+        raise RuntimeError(
+            f"SplitKBufferPool: caching the split-K buffers for split_k={split_k}, "
+            f"total_tokens={total_tokens}, h_q={h_q}, d_v={d_v}, device={device} "
+            f"({nbytes / cls._MB:.1f} MB) during CUDA graph capture would grow the pool from "
+            f"{cls._cached_bytes / cls._MB:.1f} MB in {len(cls._buffers)} buffers to "
+            f"{total / cls._MB:.1f} MB, over SGLANG_SPLITK_POOL_MAX_MB={limit_mb}. "
+            "If this footprint is expected, raise SGLANG_SPLITK_POOL_MAX_MB (0 or less "
+            "disables the check); otherwise capture fewer or smaller decode batch sizes "
+            "(--cuda-graph-max-bs-decode / --cuda-graph-bs-decode) or lower split_k."
+        )
 
     @staticmethod
     def _allocate(
@@ -3101,8 +3131,25 @@ class SplitKBufferPool:
         key = (split_k, total_tokens, h_q, d_v, device)
 
         if key not in cls._buffers or cls._device != device:
+            # Re-allocating a known key keeps its size, so only a new key adds bytes.
+            is_new = key not in cls._buffers
+            nbytes = cls._nbytes(split_k, total_tokens, h_q, d_v) if is_new else 0
+            cls._check_limit(key, nbytes)
             cls._device = device
             cls._buffers[key] = cls._allocate(split_k, total_tokens, h_q, d_v, device)
+            cls._cached_bytes += nbytes
+            logger.debug(
+                "SplitKBufferPool: cached split_k=%d total_tokens=%d h_q=%d d_v=%d on %s "
+                "(%.1f MB); %d buffers, %.1f MB in total",
+                split_k,
+                total_tokens,
+                h_q,
+                d_v,
+                device,
+                nbytes / cls._MB,
+                len(cls._buffers),
+                cls._cached_bytes / cls._MB,
+            )
 
         return cls._buffers[key]
 
@@ -3111,6 +3158,7 @@ class SplitKBufferPool:
         """Clear all cached buffers (unsafe while a captured graph still uses them)."""
         cls._buffers.clear()
         cls._device = None
+        cls._cached_bytes = 0
 
 
 # gfx942: sparse_mla_decode_gfx942.hip writes the split-K partials (fp8 MFMA scores, bf16 PV) that the par combine
