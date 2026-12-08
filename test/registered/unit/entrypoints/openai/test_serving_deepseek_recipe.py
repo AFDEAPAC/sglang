@@ -1,4 +1,6 @@
+import asyncio
 import json
+import re
 import unittest
 from types import SimpleNamespace
 
@@ -23,7 +25,9 @@ def _tokenizer_file():
         raise unittest.SkipTest(f"the tokenizer is not available: {error}")
 
 
-def _serving(test, tokenizer, *, is_multimodal=False, **server_args):
+def _serving(
+    test, tokenizer, *, is_multimodal=False, handler=None, engine=None, **server_args
+):
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
     from sglang.srt.runtime_context import publish, reset_context
     from sglang.srt.server_args import ServerArgs
@@ -44,6 +48,7 @@ def _serving(test, tokenizer, *, is_multimodal=False, **server_args):
         tokenizer=tokenizer,
         model_config=SimpleNamespace(
             is_multimodal=is_multimodal,
+            vocab_size=len(tokenizer),
             context_len=131072,
             hf_config=SimpleNamespace(
                 model_type="deepseek_v41",
@@ -53,6 +58,9 @@ def _serving(test, tokenizer, *, is_multimodal=False, **server_args):
             get_default_sampling_params=lambda: {},
         ),
         config_value=lambda name: getattr(args, name),
+        lora_registry=None,
+        generate_request=engine,
+        create_abort_task=lambda request: None,
     )
     template_manager = SimpleNamespace(
         chat_template_name=None,
@@ -62,7 +70,7 @@ def _serving(test, tokenizer, *, is_multimodal=False, **server_args):
         python_chat_template=None,
         jinja_template_may_reorder_tool_results=False,
     )
-    return OpenAIServingChat(manager, template_manager)
+    return (handler or OpenAIServingChat)(manager, template_manager)
 
 
 class TestAdapterRegistry(CustomTestCase):
@@ -106,6 +114,18 @@ class TestAdapterRegistry(CustomTestCase):
                         default_kwargs={"reasoning_effort": effort},
                     )
                 )
+
+    def test_only_v41_loads_tools_mid_conversation(self):
+        """V4 renders deferred tools up front, so only V4.1 encodes natively."""
+        from sglang.srt.entrypoints.openai import chat_encoding_adapters as registry
+
+        tokenizer = self._fast_tokenizer()
+        for spec, native in (("dsv4", False), ("dsv41", True)):
+            with self.subTest(spec=spec):
+                adapter = registry.build_chat_encoding_adapter(
+                    self._context(spec, tokenizer=tokenizer)
+                )
+                self.assertEqual(adapter.native_encoder is adapter, native)
 
     def test_no_tokenizer_builds_no_adapter(self):
         """--skip-tokenizer-init servers start, with no chat prompts to encode."""
@@ -450,6 +470,499 @@ class TestHandlerRequestSemantics(CustomTestCase):
         )
         with self.assertRaises(ValueError):
             native_text_parser("deepseek-v41", chat_encoding_spec=None, adapter=None)
+
+
+STRING = {"type": "string"}
+SEARCH_DOCS_TOOL = {
+    "name": "search_docs",
+    "description": "Search",
+    "input_schema": {"type": "object", "properties": {"q": STRING}},
+}
+TICKET_TOOL = {
+    "name": "create_ticket",
+    "description": "Ticket",
+    "input_schema": {
+        "type": "object",
+        "properties": {"order": STRING},
+        "required": ["order"],
+    },
+    "strict": True,
+    "defer_loading": True,
+}
+# Deferred, and never loaded by the requests below.
+LOOKUP_TOOL = {
+    "name": "lookup_order",
+    "description": "Lookup",
+    "input_schema": {"type": "object", "properties": {"order": STRING}},
+    "defer_loading": True,
+}
+ASK_TICKET = {"role": "user", "content": "Open a ticket for A-1"}
+SAID = {"role": "assistant", "content": "Done"}
+SEARCHED_DOCS = {
+    "role": "assistant",
+    "content": [{"type": "tool_use", "id": "t", "name": "search_docs", "input": {}}],
+}
+
+
+def _addition(tool):
+    return {"role": "system", "content": [{"type": "tool_addition", "tool": tool}]}
+
+
+ADD_TICKET = _addition({"type": "tool_reference", "name": "create_ticket"})
+DEFINE_TICKET = _addition(
+    {
+        "type": "tool_definition",
+        "definition": {k: v for k, v in TICKET_TOOL.items() if k != "defer_loading"},
+    }
+)
+
+
+def _tool_result(content):
+    block = {"type": "tool_result", "tool_use_id": "t", "content": content}
+    return {"role": "user", "content": [block]}
+
+
+def _invoke(name, **arguments):
+    parameters = "".join(
+        f'<｜DSML｜ parameter name="{key}" string="true">{value}</｜DSML｜ parameter>\n'
+        for key, value in arguments.items()
+    )
+    return f'<｜DSML｜ invoke name="{name}">\n{parameters}</｜DSML｜ invoke>\n'
+
+
+def _dsml_calls(*invokes):
+    return "<｜DSML｜ calls>\n" + "".join(invokes) + "</｜DSML｜ calls>"
+
+
+def _dsml_call(name, **arguments):
+    return _dsml_calls(_invoke(name, **arguments))
+
+
+def _schema_names(prompt):
+    return " ".join(re.findall(r'^\{"name": "([^"]+)"', prompt, flags=re.MULTILINE))
+
+
+async def _sse_payloads(stream):
+    return [
+        json.loads(line.removeprefix("data: "))
+        async for chunk in stream
+        for line in chunk.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+def _messages_answer(response, stream):
+    """The answer's blocks, as (type, text) or ("tool_use", (name, input)), then
+    its stop reasons."""
+
+    def shown(block, value):
+        if block["type"] == "tool_use":
+            return block["type"], (block["name"], value)
+        return block["type"], value
+
+    if not stream:
+        body = json.loads(response.body)
+        blocks = [
+            shown(block, block.get("input", block.get(block["type"])))
+            for block in body["content"]
+        ]
+        return blocks, [body["stop_reason"]]
+    started, streamed, stop_reasons = {}, {}, []
+    for event in asyncio.run(_sse_payloads(response.body_iterator)):
+        if event["type"] == "content_block_start":
+            started[event["index"]] = event["content_block"]
+            streamed[event["index"]] = ""
+        elif event["type"] == "content_block_delta":
+            delta = event["delta"]
+            streamed[event["index"]] += delta.get(
+                "text", delta.get("thinking", delta.get("partial_json", ""))
+            )
+        elif event["type"] == "message_delta":
+            stop_reasons.append(event["delta"]["stop_reason"])
+    blocks = [
+        shown(
+            block,
+            json.loads(streamed[index])
+            if block["type"] == "tool_use"
+            else streamed[index],
+        )
+        for index, block in sorted(started.items())
+    ]
+    return blocks, stop_reasons
+
+
+def _recipe_v41():
+    """recipe's own conversion options and V4.1 encoding, with the served image
+    token."""
+    import deepseek_recipe as recipe
+
+    from sglang.srt.parser.deepseek_recipe_renderer import IMAGE_TOKEN
+
+    special = recipe.SpecialTokens(image=IMAGE_TOKEN)
+    options = recipe.ConversionOptions().with_special_tokens(special)
+    encoding = (
+        recipe.DeepseekV41Encoding()
+        .with_special_tokens(special)
+        .with_tokenizer(recipe.Tokenizer.from_file(_tokenizer_file()))
+    )
+    return options, encoding
+
+
+class _Engine:
+    """Answers each request with its next scripted output and keeps its prompt;
+    `chunk_tokens` splits the output into chunks of that many tokens, and
+    `before_output` is awaited once, ahead of the next output."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.outputs = []
+        self.prompts = []
+        self.requests = []
+        self.chunk_tokens = None
+        self.before_output = None
+
+    def __call__(self, adapted_request, raw_request):
+        self.requests.append(adapted_request)
+        self.prompts.append(self.tokenizer.decode(adapted_request.input_ids))
+        eos = self.tokenizer.convert_tokens_to_ids("<｜end▁of▁sentence｜>")
+        output_ids = self.tokenizer.encode(
+            self.outputs.pop(0), add_special_tokens=False
+        ) + [eos]
+        step = self.chunk_tokens or len(output_ids)
+        ends = [*range(step, len(output_ids), step), len(output_ids)]
+
+        async def generate():
+            before, self.before_output = self.before_output, None
+            if before is not None:
+                await before()
+            # The engine's default streaming: each chunk holds the output so far.
+            for end in ends:
+                yield {
+                    "text": "",
+                    "output_ids": output_ids[:end],
+                    "meta_info": {
+                        "id": "rid",
+                        "prompt_tokens": len(adapted_request.input_ids),
+                        "completion_tokens": end,
+                        "cached_tokens": 0,
+                        "weight_version": "default",
+                        "finish_reason": (
+                            {"type": "stop", "matched": eos}
+                            if end == len(output_ids)
+                            else None
+                        ),
+                    },
+                }
+
+        return generate()
+
+
+class TestNativeToolLoading(CustomTestCase):
+    """Messages requests that load tools mid-conversation render once, through
+    recipe's conversion of their own wire form."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from transformers import PreTrainedTokenizerFast
+
+        cls.tokenizer = PreTrainedTokenizerFast(tokenizer_file=_tokenizer_file())
+
+    def _messages(self, **model):
+        from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+
+        engine = _Engine(self.tokenizer)
+        chat = _serving(self, self.tokenizer, engine=engine, **model)
+        return AnthropicServing(chat), engine
+
+    def _messages_request(self, messages, **fields):
+        from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+
+        fields = {"tools": [SEARCH_DOCS_TOOL, TICKET_TOOL], **fields}
+        return AnthropicMessagesRequest(
+            model="dummy", max_tokens=64, messages=messages, **fields
+        )
+
+    def test_prompt_is_recipes_rendering_in_sglang_settings(self):
+        """The prompt is recipe's encoding of the request in SGLang's settings: the
+        effort, and a trailing assistant turn re-sent as a user turn beside the
+        answer schema; a strict deferred tool stays strict once loaded."""
+        import deepseek_recipe as recipe
+
+        options, encoding = _recipe_v41()
+        found = _tool_result([{"type": "tool_reference", "tool_name": "create_ticket"}])
+        history = [ASK_TICKET, SEARCHED_DOCS, found]
+        schema = {"type": "object", "properties": {"answer": STRING}}
+        anthropic, _ = self._messages()
+        chat_request = anthropic._convert_to_chat_completion_request(
+            self._messages_request(
+                [*history, {"role": "assistant", "content": "It is"}],
+                thinking={"type": "adaptive"},
+                output_config={
+                    "effort": "xhigh",
+                    "format": {"type": "json_schema", "schema": schema},
+                },
+            )
+        )
+        # Anthropic's `xhigh` is SGLang's `max`.
+        conversation = (
+            recipe.MessagesRequest(
+                {
+                    "model": "DeepSeek-V4.1-Flash",
+                    "tools": [SEARCH_DOCS_TOOL, TICKET_TOOL],
+                    "messages": [*history, {"role": "user", "content": "It is"}],
+                    "output_config": {"effort": "max"},
+                }
+            )
+            .convert(options)
+            .conversation
+        )
+        expected = recipe.Conversation(
+            conversation.messages,
+            thinking_mode=conversation.thinking_mode,
+            tools=conversation.tools,
+            tool_choice=conversation.tool_choice,
+            reasoning_effort=conversation.reasoning_effort,
+            response_schema=schema,
+        )
+        self.assertEqual(chat_request.input_ids, encoding.encode(expected))
+        self.assertEqual(
+            [(tool.function.name, tool.function.strict) for tool in chat_request.tools],
+            [("search_docs", None), ("create_ticket", True)],
+        )
+
+    def test_output_keeps_only_what_the_prompt_allows(self):
+        """A call to a tool the prompt does not offer is dropped, streamed or not: an
+        offered call after it keeps its arguments, and under `none` the answer ends
+        where the call starts."""
+        unloaded = _invoke("create_ticket", order="A-1")
+        unclosed = "Grüße ☃ 你好<｜DSML｜ calls>\n" + unloaded.partition("</")[0]
+        both = _dsml_calls(_invoke("lookup_order", order="A-1"), unloaded)
+        for output, fields, expected, stop_reason in (
+            (
+                both,
+                {"tools": [SEARCH_DOCS_TOOL, TICKET_TOOL, LOOKUP_TOOL]},
+                [("tool_use", ("create_ticket", {"order": "A-1"}))],
+                "tool_use",
+            ),
+            (
+                unclosed,
+                {"tool_choice": {"type": "none"}},
+                [("text", "Grüße ☃ 你好")],
+                "end_turn",
+            ),
+        ):
+            for stream in (False, True):
+                with self.subTest(output=output, stream=stream):
+                    anthropic, engine = self._messages()
+                    engine.chunk_tokens = 1 if stream else None
+                    engine.outputs.append(output)
+                    request = self._messages_request(
+                        [ASK_TICKET, ADD_TICKET], stream=stream, **fields
+                    )
+                    response = asyncio.run(anthropic.handle_messages(request, None))
+                    self.assertEqual(
+                        _messages_answer(response, stream), (expected, [stop_reason])
+                    )
+
+    def test_thinking_then_a_call_to_a_referenced_tool(self):
+        """With thinking on, the prompt opens the reasoning block after the tool
+        update, and the answer splits into the thinking and a call to the tool the
+        history loaded, streamed or not."""
+        found = _tool_result([{"type": "tool_reference", "tool_name": "create_ticket"}])
+        output = "Need a ticket.</think>" + _dsml_call("create_ticket", order="A-1")
+        think = self.tokenizer.convert_tokens_to_ids("<think>")
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                anthropic, engine = self._messages()
+                engine.chunk_tokens = 1 if stream else None
+                engine.outputs.append(output)
+                request = self._messages_request(
+                    [ASK_TICKET, SEARCHED_DOCS, found],
+                    thinking={"type": "adaptive"},
+                    stream=stream,
+                )
+                response = asyncio.run(anthropic.handle_messages(request, None))
+                self.assertEqual(
+                    _messages_answer(response, stream),
+                    (
+                        [
+                            ("thinking", "Need a ticket."),
+                            ("tool_use", ("create_ticket", {"order": "A-1"})),
+                        ],
+                        ["tool_use"],
+                    ),
+                )
+                self.assertEqual(engine.requests[-1].input_ids[-1], think)
+                prompt = engine.prompts[-1]
+                self.assertGreater(
+                    prompt.index("### Updated Tool Schemas"),
+                    prompt.index(ASK_TICKET["content"]),
+                )
+
+    def test_images_reach_the_engine_in_placeholder_order(self):
+        """Images around a tool update reach the engine in the order of their
+        placeholders; a model without image input rejects them."""
+
+        def image(url):
+            return {"type": "image", "source": {"type": "url", "url": url}}
+
+        urls = ["https://example.com/0.png", "https://example.com/1.png"]
+        texts = ["What is broken here?", "And on this one?"]
+        found = _tool_result([{"type": "tool_reference", "tool_name": "create_ticket"}])
+        messages = [
+            {
+                "role": "user",
+                "content": [image(urls[0]), {"type": "text", "text": texts[0]}],
+            },
+            SEARCHED_DOCS,
+            found,
+            SAID,
+            {
+                "role": "user",
+                "content": [image(urls[1]), {"type": "text", "text": texts[1]}],
+            },
+        ]
+        anthropic, engine = self._messages(is_multimodal=True)
+        engine.outputs.append("Done.")
+        response = asyncio.run(
+            anthropic.handle_messages(self._messages_request(messages), None)
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([data.url for data in engine.requests[-1].image_data], urls)
+        prompt = engine.prompts[-1]
+        update = prompt.index("### Updated Tool Schemas")
+        self.assertLess(prompt.index(texts[0]), update)
+        self.assertGreater(prompt.index(texts[1]), update)
+
+        anthropic, engine = self._messages()
+        rejected = asyncio.run(
+            anthropic.handle_messages(self._messages_request(messages), None)
+        )
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("image input is not supported", rejected.body.decode())
+        self.assertEqual(engine.requests, [])
+
+    def test_requests_that_load_no_tool_keep_the_chat_path(self):
+        """A request that neither defers a tool nor references one renders through
+        the Chat path, with thinking on or off, and keeps its calls."""
+        # recipe's Chat encoding rejects strict and non-strict tools side by side.
+        ticket = {
+            k: v for k, v in TICKET_TOOL.items() if k not in ("defer_loading", "strict")
+        }
+        tools = [SEARCH_DOCS_TOOL, ticket]
+        anthropic, engine = self._messages()
+        for thinking in (None, {"type": "adaptive"}):
+            with self.subTest(thinking=thinking):
+                fields = {"tools": tools}
+                if thinking is not None:
+                    fields["thinking"] = thinking
+                chat_request = anthropic._convert_to_chat_completion_request(
+                    self._messages_request(
+                        [ASK_TICKET, SEARCHED_DOCS, _tool_result("ok")], **fields
+                    )
+                )
+                self.assertIsNone(chat_request.input_ids)
+                self.assertFalse(chat_request._drops_unlisted_tool_calls)
+        engine.outputs.append(_dsml_call("create_ticket", order="A-1"))
+        response = asyncio.run(
+            anthropic.handle_messages(
+                self._messages_request([ASK_TICKET], tools=tools), None
+            )
+        )
+        self.assertEqual(
+            _messages_answer(response, stream=False),
+            ([("tool_use", ("create_ticket", {"order": "A-1"}))], ["tool_use"]),
+        )
+        self.assertEqual(_schema_names(engine.prompts[-1]), "search_docs create_ticket")
+        self.assertNotIn("### Updated Tool Schemas", engine.prompts[-1])
+
+    def test_messages_blocks_take_effect_where_they_stand(self):
+        """A tool a tool_addition block defines by value renders as the same tool
+        declared deferred and added by reference; an exact repeat adds nothing, and
+        a reference before the definition is a client error. A `clear_at:
+        "next_user_message"` system message renders until a user message follows,
+        and is rejected where it could not be dropped cleanly. A search result
+        block, given directly or in a tool result, reads as its Chat path text, and
+        count_tokens counts the prompt Messages sends."""
+        from sglang.srt.entrypoints.anthropic import protocol
+
+        anthropic, engine = self._messages()
+
+        def prompt(messages, **fields):
+            chat_request = anthropic._convert_to_chat_completion_request(
+                self._messages_request(messages, **fields)
+            )
+            return self.tokenizer.decode(chat_request.input_ids)
+
+        again = [SAID, ASK_TICKET]
+        by_reference = prompt([ASK_TICKET, ADD_TICKET, *again])
+        self.assertGreater(
+            by_reference.index("### Updated Tool Schemas"),
+            by_reference.index(ASK_TICKET["content"]),
+        )
+        self.assertEqual(
+            prompt(
+                [ASK_TICKET, DEFINE_TICKET, *again, DEFINE_TICKET],
+                tools=[SEARCH_DOCS_TOOL],
+            ),
+            by_reference,
+        )
+        self.assertEqual(
+            prompt([ASK_TICKET, ADD_TICKET, *again, DEFINE_TICKET]), by_reference
+        )
+        early = self._messages_request(
+            [ASK_TICKET, ADD_TICKET, *again, DEFINE_TICKET], tools=[SEARCH_DOCS_TOOL]
+        )
+        rejected = asyncio.run(anthropic.handle_messages(early, None))
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("precedes the tool_definition", rejected.body.decode())
+
+        text = {"type": "text", "text": "REMINDER"}
+        note = {"role": "system", "clear_at": "next_user_message", "content": [text]}
+        answered = [SEARCHED_DOCS, _tool_result("ok")]
+        for messages, rendered in (
+            ([ASK_TICKET, note, SAID], True),
+            ([ASK_TICKET, note, *answered], False),
+            ([ASK_TICKET, {**note, "clear_at": "never"}, *answered], True),
+        ):
+            with self.subTest(messages=messages):
+                self.assertEqual("REMINDER" in prompt(messages), rendered)
+        cached = [{**text, "cache_control": {"type": "ephemeral"}}]
+        for messages, error in (
+            ([{**ASK_TICKET, "clear_at": "never"}], "only permitted on role 'system'"),
+            ([ASK_TICKET, {**note, **ADD_TICKET}], "supports text blocks only"),
+            ([ASK_TICKET, {**note, "output_config": {}}], "output_config is not"),
+            ([ASK_TICKET, {**note, "content": cached}], "cache_control is not"),
+            ([ASK_TICKET, note, ASK_TICKET], "must follow a user message"),
+            ([ASK_TICKET, SAID, note], "must follow a user message"),
+        ):
+            with self.subTest(messages=messages):
+                with self.assertRaisesRegex(ValueError, error):
+                    prompt(messages)
+
+        found = {
+            "type": "search_result",
+            "source": "https://example.com/refunds",
+            "title": "Refunds",
+            "content": [{"type": "text", "text": "Refunds take 5 days."}],
+        }
+        asked = {"role": "user", "content": [found, {"type": "text", "text": "Why?"}]}
+        engine.outputs.append("5 days.")
+        request = self._messages_request([asked, SEARCHED_DOCS, _tool_result([found])])
+        response = asyncio.run(anthropic.handle_messages(request, None))
+        self.assertEqual(json.loads(response.body)["content"][0]["text"], "5 days.")
+        shown = "Title: Refunds\nSource: https://example.com/refunds\nContent: Refunds"
+        self.assertEqual(engine.prompts[-1].count(shown), 2)
+
+        count = protocol.AnthropicCountTokensRequest(
+            model="dummy", messages=request.messages, tools=request.tools
+        )
+        counted = asyncio.run(anthropic.handle_count_tokens(count, None))
+        self.assertEqual(counted.status_code, 200)
+        self.assertEqual(
+            json.loads(counted.body)["input_tokens"], len(engine.requests[-1].input_ids)
+        )
 
 
 if __name__ == "__main__":
