@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 class InklingChatEncodingAdapter:
     collects_openai_media = True
     strict_tool_call_arguments = True
+    native_encoder = None
 
     def __init__(
         self,

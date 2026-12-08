@@ -950,6 +950,12 @@ class ChatCompletionRequest(PDRoutingFields):
     # renders these, while ``tools`` (flattened to ``<namespace>.<function>``) still
     # drives tool-call parsing.
     _template_tools: Optional[List[Dict[str, Any]]] = PrivateAttr(default=None)
+    # Set with ``input_ids`` by a caller that rendered them itself: the images the
+    # prompt's placeholders stand for, in order.
+    _input_image_data: Optional[List[Any]] = PrivateAttr(default=None)
+    # Whether ``tools`` are the only tools the rendered prompt shows, so a call
+    # to any other tool is dropped rather than returned.
+    _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
     tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = Field(
         default="auto", examples=["none"]
     )  # noqa
